@@ -28,6 +28,7 @@
 #include <memory>
 #include <unistd.h>
 #include <functional>
+#include <map>
 #include <nixl.h>
 #include <nixl_types.h>
 #include "utils/utils.h"
@@ -47,6 +48,8 @@ class xferBenchNixlWorker: public xferBenchWorker {
         std::vector<NixlMemRegion> local_regs_;
         std::vector<GusliDeviceConfig> gusli_devices;
         std::string remote_agent_name;
+        std::map<int, std::string> m2n_peer_agent_names_;
+        std::map<int, xferBenchIOV> m2n_peer_target_iovs_;
         std::optional<xferBenchIOV> completion_counter_iov;
 
     public:
@@ -73,7 +76,13 @@ class xferBenchNixlWorker: public xferBenchWorker {
                  const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
                  const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) override;
 
+        int
+        runManyToManySweep(const std::vector<std::vector<xferBenchIOV>> &iov_lists,
+                           nixlbench::m2n::BenchmarkReport &report) override;
+
     private:
+        int
+        exchangeManyToManyMetadata();
         std::optional<xferBenchIOV>
         initBasicDescDram(size_t buffer_size, int mem_dev_id);
         std::optional<xferBenchIOV>

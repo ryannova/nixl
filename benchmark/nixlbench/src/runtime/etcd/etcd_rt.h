@@ -56,7 +56,12 @@ private:
     int my_rank; // Rank information
     int global_size;
     uint64_t barrier_gen;
+    uint64_t reduce_gen;
+    uint64_t bcast_gen;
     std::atomic<int> *terminate;
+
+    int
+    reduceDoubleImpl(int op_mode, double *local_value, double *global_value, int dest_rank);
 
     bool error() const { return terminate != nullptr && *terminate; };
     bool should_retry(int value, int max = 60) const {
@@ -97,6 +102,8 @@ public:
     int recvChar(char *buffer, size_t count, int src_rank) override;
 
     int reduceSumDouble(double *local_value, double *global_value, int dest_rank) override;
+    int reduceMaxDouble(double *local_value, double *global_value, int dest_rank) override;
+    int reduceMinDouble(double *local_value, double *global_value, int dest_rank) override;
 
     // Barrier synchronization
     int

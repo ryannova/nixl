@@ -32,6 +32,7 @@
 #include <gflags/gflags.h>
 
 #include "runtime/etcd/etcd_rt.h"
+#include "utils/m2n_planner.h"
 #include "utils/neuron.h"
 #include "utils/utils.h"
 
@@ -41,6 +42,7 @@
 #define NB_ARG_UINT32(param_name, def_val, help_text) DEFINE_uint32(param_name, def_val, help_text)
 #define NB_ARG_UINT64(param_name, def_val, help_text) DEFINE_uint64(param_name, def_val, help_text)
 #define NB_ARG_INT32(param_name, def_val, help_text) DEFINE_int32(param_name, def_val, help_text)
+#define NB_ARG_DOUBLE(param_name, def_val, help_text) DEFINE_double(param_name, def_val, help_text)
 
 /**********
  * xferBench Config
@@ -53,7 +55,7 @@ NB_ARG_STRING(
     "Name of benchmark group. Use different names to run multiple benchmarks in parallel");
 NB_ARG_STRING(runtime_type,
               XFERBENCH_RT_ETCD,
-              "Runtime type to use for communication [ETCD, ASIO]");
+              "Runtime type to use for communication [ETCD, ASIO, MPI]");
 NB_ARG_STRING(worker_type, XFERBENCH_WORKER_NIXL, "Type of worker [nixl, nvshmem]");
 NB_ARG_STRING(backend,
               XFERBENCH_BACKEND_UCX,
@@ -67,7 +69,12 @@ NB_ARG_STRING(target_seg_type,
               XFERBENCH_SEG_TYPE_DRAM,
               "Type of memory segment for target [DRAM, VRAM]. Note: Storage backends determine "
               "remote type automatically.");
-NB_ARG_STRING(scheme, XFERBENCH_SCHEME_PAIRWISE, "Scheme: pairwise, manytoone, onetomany, tp");
+NB_ARG_STRING(scheme,
+              XFERBENCH_SCHEME_PAIRWISE,
+              "Scheme: pairwise, manytoone, onetomany, tp, manytomany");
+NB_ARG_STRING(m2n_pattern,
+              XFERBENCH_M2N_PATTERN_ALL_TO_ALL,
+              "Transfer pattern for scheme=manytomany [all_to_all, reshard]");
 NB_ARG_STRING(mode, XFERBENCH_MODE_SG, "MODE: SG (Single GPU per proc), MG (Multi GPU per proc)");
 NB_ARG_STRING(op_type, XFERBENCH_OP_WRITE, "Op type: READ, WRITE");
 NB_ARG_BOOL(check_consistency, false, "Enable Consistency Check");
@@ -128,12 +135,56 @@ NB_ARG_STRING(etcd_endpoints,
 
 NB_ARG_STRING(asio_address,
               "127.0.0.1",
-              "Address for direct socket communication for 2 instances with ASIO runtime");
+              "Coordinator address (IP or hostname) for ASIO runtime");
+
+NB_ARG_STRING(asio_server_ip,
+              "",
+              "Optional hub server IP/hostname for ASIO runtime (overrides --asio_address)");
 
 // Should be UINT16 but that's not available
 NB_ARG_UINT32(asio_port,
               12345,
-              "Port for direct socket communication for 2 instances with ASIO runtime");
+              "Coordinator listen port for ASIO runtime");
+
+NB_ARG_INT32(asio_rank,
+             -1,
+             "Explicit ASIO rank in [0, M+N-1] (0 = hub server); -1 auto-assigns rank");
+
+NB_ARG_DOUBLE(asio_connect_timeout_sec,
+              30.0,
+              "Startup connect/accept timeout in seconds for ASIO runtime");
+
+NB_ARG_DOUBLE(asio_recv_timeout_sec,
+              30.0,
+              "Control-plane receive/barrier timeout in seconds for ASIO runtime");
+
+NB_ARG_DOUBLE(xfer_timeout_sec,
+              60.0,
+              "Per-transfer stall watchdog timeout in seconds (0 disables watchdog)");
+
+NB_ARG_DOUBLE(baseline_bw_gbps,
+              0.0,
+              "Optional reference baseline bandwidth in GB/s (1e9 bytes/sec) for efficiency ratio");
+
+NB_ARG_STRING(json_output,
+              "",
+              "Optional output path for structured versioned JSON metrics report (rank 0)");
+
+NB_ARG_DOUBLE(soak_duration_sec,
+              0.0,
+              "Sustained soak duration in seconds for scheme=manytomany (0 = fixed num_iter)");
+
+NB_ARG_DOUBLE(soak_report_interval_sec,
+              5.0,
+              "Periodic window report interval in seconds during soak mode");
+
+NB_ARG_INT32(soak_check_every,
+             0,
+             "During soak mode with --check_consistency, verify every N iterations (0 = start/end)");
+
+NB_ARG_UINT64(verify_salt,
+              0x5A17C0FFEEULL,
+              "Deterministic base salt for SplitMix64 consistency verification");
 
 NB_ARG_STRING(randomize_location_mode,
               "none",
@@ -249,6 +300,7 @@ NB_ARG_BOOL(use_device_api,
             "block size (num_threads <= 32 -> THREAD level; > 32 -> WARP level, must be a "
             "multiple of 32), and the internal CPU thread count is forced to 1.");
 
+#undef NB_ARG_DOUBLE
 #undef NB_ARG_INT32
 #undef NB_ARG_UINT32
 #undef NB_ARG_UINT64
@@ -283,7 +335,19 @@ bool xferBenchConfig::use_hugepages = false;
 std::string xferBenchConfig::device_list = "";
 std::string xferBenchConfig::etcd_endpoints = "";
 std::string xferBenchConfig::asio_address = "127.0.0.1";
+std::string xferBenchConfig::asio_server_ip = "";
 std::uint16_t xferBenchConfig::asio_port = 12345;
+int xferBenchConfig::asio_rank = -1;
+double xferBenchConfig::asio_connect_timeout_sec = 30.0;
+double xferBenchConfig::asio_recv_timeout_sec = 30.0;
+std::string xferBenchConfig::m2n_pattern = XFERBENCH_M2N_PATTERN_ALL_TO_ALL;
+double xferBenchConfig::xfer_timeout_sec = 60.0;
+double xferBenchConfig::baseline_bw_gbps = 0.0;
+std::string xferBenchConfig::json_output = "";
+double xferBenchConfig::soak_duration_sec = 0.0;
+double xferBenchConfig::soak_report_interval_sec = 5.0;
+int xferBenchConfig::soak_check_every = 0;
+uint64_t xferBenchConfig::verify_salt = 0x5A17C0FFEEULL;
 std::string xferBenchConfig::randomize_location_mode = "none";
 uint64_t xferBenchConfig::randomize_location_mode_seed = 0;
 std::string xferBenchConfig::benchmark_group = "default";
@@ -546,6 +610,15 @@ xferBenchConfig::loadParams(void) {
     initiator_seg_type = NB_ARG(initiator_seg_type);
     target_seg_type = NB_ARG(target_seg_type);
     scheme = NB_ARG(scheme);
+    if (scheme != XFERBENCH_SCHEME_PAIRWISE && scheme != XFERBENCH_SCHEME_ONE_TO_MANY &&
+        scheme != XFERBENCH_SCHEME_MANY_TO_ONE && scheme != XFERBENCH_SCHEME_TP &&
+        scheme != XFERBENCH_SCHEME_MANY_TO_MANY) {
+        std::cerr << "Invalid scheme: " << scheme
+                  << ". Must be one of [pairwise, manytoone, onetomany, tp, manytomany]"
+                  << std::endl;
+        return -1;
+    }
+    m2n_pattern = NB_ARG(m2n_pattern);
     mode = NB_ARG(mode);
     op_type = NB_ARG(op_type);
     if (op_type != XFERBENCH_OP_READ && op_type != XFERBENCH_OP_WRITE) {
@@ -598,7 +671,40 @@ xferBenchConfig::loadParams(void) {
     }
     etcd_endpoints = NB_ARG(etcd_endpoints);
     asio_address = NB_ARG(asio_address);
+    asio_server_ip = NB_ARG(asio_server_ip);
+    if (!asio_server_ip.empty()) {
+        asio_address = asio_server_ip;
+    }
     asio_port = NB_ARG(asio_port);
+    asio_rank = NB_ARG(asio_rank);
+    asio_connect_timeout_sec = NB_ARG(asio_connect_timeout_sec);
+    asio_recv_timeout_sec = NB_ARG(asio_recv_timeout_sec);
+    xfer_timeout_sec = NB_ARG(xfer_timeout_sec);
+    baseline_bw_gbps = NB_ARG(baseline_bw_gbps);
+    json_output = NB_ARG(json_output);
+    soak_duration_sec = NB_ARG(soak_duration_sec);
+    soak_report_interval_sec = NB_ARG(soak_report_interval_sec);
+    soak_check_every = NB_ARG(soak_check_every);
+    verify_salt = NB_ARG(verify_salt);
+
+    if (asio_connect_timeout_sec <= 0.0 || asio_recv_timeout_sec <= 0.0) {
+        std::cerr << "asio_connect_timeout_sec and asio_recv_timeout_sec must be > 0" << std::endl;
+        return -1;
+    }
+    if (xfer_timeout_sec < 0.0) {
+        std::cerr << "xfer_timeout_sec must be >= 0 (0 disables watchdog)" << std::endl;
+        return -1;
+    }
+    if (baseline_bw_gbps < 0.0) {
+        std::cerr << "baseline_bw_gbps must be >= 0" << std::endl;
+        return -1;
+    }
+    if (soak_duration_sec < 0.0 || soak_report_interval_sec <= 0.0 || soak_check_every < 0) {
+        std::cerr << "Invalid soak parameters: soak_duration_sec >= 0, "
+                     "soak_report_interval_sec > 0, soak_check_every >= 0 required"
+                  << std::endl;
+        return -1;
+    }
     randomize_location_mode = NB_ARG(randomize_location_mode);
     randomize_location_mode_seed = NB_ARG(randomize_location_mode_seed);
     filepath = NB_ARG(filepath);
@@ -683,6 +789,18 @@ xferBenchConfig::loadParams(void) {
         } else if (runtime_type == XFERBENCH_RT_ASIO) {
             std::cout << "Using address " << asio_address << " port " << asio_port
                       << " for ASIO runtime" << std::endl;
+        } else if (runtime_type == XFERBENCH_RT_MPI) {
+#if HAVE_MPI
+            std::cout << "Using MPI runtime" << std::endl;
+#else
+            std::cerr << "MPI runtime requested but nixlbench was built without MPI support"
+                      << std::endl;
+            return -1;
+#endif
+        } else {
+            std::cerr << "Invalid runtime_type: " << runtime_type
+                      << ". Must be one of [ETCD, ASIO, MPI]" << std::endl;
+            return -1;
         }
     }
 
@@ -718,26 +836,8 @@ xferBenchConfig::loadParams(void) {
         }
     }
 
-    if ((max_block_size * max_batch_size) > (total_buffer_size / num_initiator_dev)) {
-        std::cerr
-            << "Incorrect buffer size configuration for Initiator"
-            << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
-            << std::endl;
-        return -1;
-    }
-    if ((max_block_size * max_batch_size) > (total_buffer_size / num_target_dev)) {
-        std::cerr
-            << "Incorrect buffer size configuration for Target"
-            << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
-            << std::endl;
-        return -1;
-    }
-    if ((max_block_size * max_batch_size) > (total_buffer_size / num_threads)) {
-        std::cerr << "Incorrect buffer size configuration "
-                  << "(max_block_size * max_batch_size) "
-                  << "(" << (max_block_size * max_batch_size) << ")"
-                  << " is > (total_buffer_size / num_threads) ("
-                  << (total_buffer_size / num_threads) << ")" << std::endl;
+    if (num_initiator_dev < 1 || num_target_dev < 1) {
+        std::cerr << "num_initiator_dev and num_target_dev must both be >= 1" << std::endl;
         return -1;
     }
 
@@ -746,32 +846,134 @@ xferBenchConfig::loadParams(void) {
         return -1;
     }
 
-    int partition = (num_threads * large_blk_iter_ftr);
-    if (num_iter % partition) {
-        num_iter += partition - (num_iter % partition);
-        std::cout << "WARNING: Adjusting num_iter to " << num_iter
-                  << " to allow equal distribution to " << num_threads << " threads" << std::endl;
-    }
-    if (warmup_iter % partition) {
-        warmup_iter += partition - (warmup_iter % partition);
-        std::cout << "WARNING: Adjusting warmup_iter to " << warmup_iter
-                  << " to allow equal distribution to " << num_threads << " threads" << std::endl;
-    }
-    partition = (num_initiator_dev * num_threads);
-    if (total_buffer_size % partition) {
-        std::cerr << "Total_buffer_size must be divisible by the product of num_threads and "
-                     "num_initiator_dev"
-                  << ", next such value is "
-                  << total_buffer_size + partition - (total_buffer_size % partition) << std::endl;
-        return -1;
-    }
-    partition = (num_target_dev * num_threads);
-    if (total_buffer_size % partition) {
-        std::cerr << "Total_buffer_size must be divisible by the product of num_threads and "
-                     "num_target_dev"
-                  << ", next such value is "
-                  << total_buffer_size + partition - (total_buffer_size % partition) << std::endl;
-        return -1;
+    if (IS_MANY_TO_MANY()) {
+        if (worker_type != XFERBENCH_WORKER_NIXL) {
+            std::cerr << "scheme=manytomany is supported only with worker_type=nixl" << std::endl;
+            return -1;
+        }
+        if (isStorageBackend()) {
+            std::cerr << "scheme=manytomany is not supported with storage backends" << std::endl;
+            return -1;
+        }
+        if (mode != XFERBENCH_MODE_SG) {
+            std::cerr << "scheme=manytomany requires --mode=SG (one rank per process, total M+N)"
+                      << std::endl;
+            return -1;
+        }
+        auto parsed_pat = nixlbench::m2n::parsePattern(m2n_pattern);
+        if (!parsed_pat.has_value()) {
+            std::cerr << "Invalid --m2n_pattern: " << m2n_pattern
+                      << ". Must be one of [all_to_all, reshard]" << std::endl;
+            return -1;
+        }
+        if (pipeline_depth != 1) {
+            std::cerr << "scheme=manytomany currently requires --pipeline_depth=1 "
+                         "(concurrent peer transfers are already pipelined across active peers)"
+                      << std::endl;
+            return -1;
+        }
+        if (start_block_size == 0 || start_block_size > max_block_size) {
+            std::cerr << "Invalid block size range: start_block_size=" << start_block_size
+                      << " max_block_size=" << max_block_size << std::endl;
+            return -1;
+        }
+        if (start_batch_size == 0 || start_batch_size > max_batch_size) {
+            std::cerr << "Invalid batch size range: start_batch_size=" << start_batch_size
+                      << " max_batch_size=" << max_batch_size << std::endl;
+            return -1;
+        }
+        if (asio_rank != -1 &&
+            (asio_rank < 0 || asio_rank >= num_initiator_dev + num_target_dev)) {
+            std::cerr << "Invalid --asio_rank=" << asio_rank << " for M+N="
+                      << (num_initiator_dev + num_target_dev) << std::endl;
+            return -1;
+        }
+        const size_t init_req = nixlbench::m2n::requiredInitiatorBufferBytes(
+            *parsed_pat, num_initiator_dev, num_target_dev, max_block_size, max_batch_size);
+        const size_t tgt_req = nixlbench::m2n::requiredTargetBufferBytes(
+            *parsed_pat, num_initiator_dev, num_target_dev, max_block_size, max_batch_size);
+        const size_t init_cap =
+            (total_buffer_size + static_cast<size_t>(num_initiator_dev) - 1U) /
+            static_cast<size_t>(num_initiator_dev);
+        const size_t tgt_cap =
+            (total_buffer_size + static_cast<size_t>(num_target_dev) - 1U) /
+            static_cast<size_t>(num_target_dev);
+        if (init_req > init_cap || tgt_req > tgt_cap) {
+            const size_t min_total = std::max(
+                init_req * static_cast<size_t>(num_initiator_dev),
+                tgt_req * static_cast<size_t>(num_target_dev));
+            std::cerr << "Insufficient --total_buffer_size (" << total_buffer_size
+                      << ") for scheme=manytomany pattern=" << m2n_pattern
+                      << " M=" << num_initiator_dev << " N=" << num_target_dev
+                      << " max_block_size=" << max_block_size
+                      << " max_batch_size=" << max_batch_size
+                      << " (need initiator_buf>=" << init_req << ", target_buf>=" << tgt_req
+                      << "; minimum --total_buffer_size=" << min_total << ")" << std::endl;
+            return -1;
+        }
+        if (large_blk_iter_ftr > 1) {
+            if (num_iter % large_blk_iter_ftr != 0) {
+                num_iter += large_blk_iter_ftr - (num_iter % large_blk_iter_ftr);
+            }
+            if (warmup_iter > 0 && warmup_iter % large_blk_iter_ftr != 0) {
+                warmup_iter += large_blk_iter_ftr - (warmup_iter % large_blk_iter_ftr);
+            }
+        }
+    } else {
+        if ((max_block_size * max_batch_size) > (total_buffer_size / num_initiator_dev)) {
+            std::cerr
+                << "Incorrect buffer size configuration for Initiator"
+                << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
+                << std::endl;
+            return -1;
+        }
+        if ((max_block_size * max_batch_size) > (total_buffer_size / num_target_dev)) {
+            std::cerr
+                << "Incorrect buffer size configuration for Target"
+                << "(max_block_size * max_batch_size) is > (total_buffer_size / num_target_dev)"
+                << std::endl;
+            return -1;
+        }
+        if ((max_block_size * max_batch_size) > (total_buffer_size / num_threads)) {
+            std::cerr << "Incorrect buffer size configuration "
+                      << "(max_block_size * max_batch_size) "
+                      << "(" << (max_block_size * max_batch_size) << ")"
+                      << " is > (total_buffer_size / num_threads) ("
+                      << (total_buffer_size / num_threads) << ")" << std::endl;
+            return -1;
+        }
+
+        int partition = (num_threads * large_blk_iter_ftr);
+        if (num_iter % partition) {
+            num_iter += partition - (num_iter % partition);
+            std::cout << "WARNING: Adjusting num_iter to " << num_iter
+                      << " to allow equal distribution to " << num_threads << " threads"
+                      << std::endl;
+        }
+        if (warmup_iter % partition) {
+            warmup_iter += partition - (warmup_iter % partition);
+            std::cout << "WARNING: Adjusting warmup_iter to " << warmup_iter
+                      << " to allow equal distribution to " << num_threads << " threads"
+                      << std::endl;
+        }
+        partition = (num_initiator_dev * num_threads);
+        if (total_buffer_size % partition) {
+            std::cerr << "Total_buffer_size must be divisible by the product of num_threads and "
+                         "num_initiator_dev"
+                      << ", next such value is "
+                      << total_buffer_size + partition - (total_buffer_size % partition)
+                      << std::endl;
+            return -1;
+        }
+        partition = (num_target_dev * num_threads);
+        if (total_buffer_size % partition) {
+            std::cerr << "Total_buffer_size must be divisible by the product of num_threads and "
+                         "num_target_dev"
+                      << ", next such value is "
+                      << total_buffer_size + partition - (total_buffer_size % partition)
+                      << std::endl;
+            return -1;
+        }
     }
 
     return 0;
@@ -793,7 +995,7 @@ xferBenchConfig::printConfig() {
     printSeparator('*');
     std::cout << "NIXLBench Configuration" << std::endl;
     printSeparator('*');
-    printOption("Runtime (--runtime_type=[ETCD,ASIO])", runtime_type);
+    printOption("Runtime (--runtime_type=[ETCD,ASIO,MPI])", runtime_type);
     if (runtime_type == XFERBENCH_RT_ETCD) {
         if (etcd_endpoints.empty()) {
             printOption("ETCD Endpoint ", "disabled (storage backend)");
@@ -801,8 +1003,11 @@ xferBenchConfig::printConfig() {
             printOption("ETCD Endpoint ", etcd_endpoints);
         }
     } else if (runtime_type == XFERBENCH_RT_ASIO) {
-        printOption("ASIO Address (--asio_address) ", asio_address);
+        printOption("ASIO Address (--asio_address/--asio_server_ip)", asio_address);
         printOption("ASIO Port (--asio_port) ", std::to_string(asio_port));
+        if (asio_rank >= 0) {
+            printOption("ASIO Rank (--asio_rank)", std::to_string(asio_rank));
+        }
     }
     printOption("Worker type (--worker_type=[nixl,nvshmem])", worker_type);
     if (worker_type == XFERBENCH_WORKER_NIXL) {
@@ -903,7 +1108,28 @@ xferBenchConfig::printConfig() {
     }
     printOption("Initiator seg type (--initiator_seg_type=[DRAM,VRAM])", initiator_seg_type);
     printOption("Target seg type (--target_seg_type=[DRAM,VRAM])", target_seg_type);
-    printOption("Scheme (--scheme=[pairwise,manytoone,onetomany,tp])", scheme);
+    printOption("Scheme (--scheme=[pairwise,manytoone,onetomany,tp,manytomany])", scheme);
+    if (IS_MANY_TO_MANY()) {
+        printOption("M-to-N Pattern (--m2n_pattern=[all_to_all,reshard])", m2n_pattern);
+        if (xfer_timeout_sec > 0.0) {
+            printOption("Transfer timeout sec (--xfer_timeout_sec)",
+                        std::to_string(xfer_timeout_sec));
+        }
+        if (baseline_bw_gbps > 0.0) {
+            printOption("Baseline BW GB/s (--baseline_bw_gbps)",
+                        std::to_string(baseline_bw_gbps));
+        }
+        if (soak_duration_sec > 0.0) {
+            printOption("Soak duration sec (--soak_duration_sec)",
+                        std::to_string(soak_duration_sec));
+            printOption("Soak report interval sec (--soak_report_interval_sec)",
+                        std::to_string(soak_report_interval_sec));
+            printOption("Soak check every (--soak_check_every)", std::to_string(soak_check_every));
+        }
+    }
+    if (!json_output.empty()) {
+        printOption("JSON output (--json_output)", json_output);
+    }
     printOption("Mode (--mode=[SG,MG])", mode);
     printOption("Op type (--op_type=[READ,WRITE])", op_type);
     printOption("Check consistency (--check_consistency=[0,1])", std::to_string(check_consistency));
@@ -934,13 +1160,26 @@ xferBenchConfig::parseDeviceList() {
     std::string dev;
     std::stringstream ss(xferBenchConfig::device_list);
 
-    // TODO: Add support for other schemes
-    if (xferBenchConfig::scheme == XFERBENCH_SCHEME_PAIRWISE &&
-        xferBenchConfig::device_list != "all") {
-        while (std::getline(ss, dev, ',')) {
-            devices.push_back(dev);
-        }
+    if (xferBenchConfig::device_list == "all" || xferBenchConfig::device_list.empty()) {
+        devices.push_back("all");
+        return devices;
+    }
 
+    while (std::getline(ss, dev, ',')) {
+        const auto start = dev.find_first_not_of(" \t");
+        if (start == std::string::npos) {
+            continue;
+        }
+        const auto end = dev.find_last_not_of(" \t");
+        devices.push_back(dev.substr(start, end - start + 1U));
+    }
+
+    if (devices.empty()) {
+        devices.push_back("all");
+        return devices;
+    }
+
+    if (xferBenchConfig::scheme == XFERBENCH_SCHEME_PAIRWISE) {
         if ((int)devices.size() != xferBenchConfig::num_initiator_dev ||
             (int)devices.size() != xferBenchConfig::num_target_dev) {
             std::cerr << "Incorrect device list " << xferBenchConfig::device_list
@@ -948,8 +1187,18 @@ xferBenchConfig::parseDeviceList() {
                       << std::endl;
             return {};
         }
-    } else {
-        devices.push_back("all");
+    } else if (xferBenchConfig::backend == XFERBENCH_BACKEND_GUSLI ||
+               xferBenchConfig::backend == XFERBENCH_BACKEND_GPUNETIO) {
+        // Storage/GPUNetIO backends parse device_list themselves directly.
+        return devices;
+    } else if (xferBenchConfig::scheme == XFERBENCH_SCHEME_MANY_TO_MANY) {
+        const int m = xferBenchConfig::num_initiator_dev;
+        const int n = xferBenchConfig::num_target_dev;
+        const int cnt = static_cast<int>(devices.size());
+        if (cnt != 1 && cnt != m && cnt != n && cnt != (m + n) && cnt < std::max(m, n)) {
+            std::cout << "Note: device_list has " << cnt << " entries for M=" << m << ", N=" << n
+                      << "; mapping modulo device count per rank." << std::endl;
+        }
     }
 
     return devices;
@@ -997,7 +1246,7 @@ xferBenchUtils::getDevToUse() {
 }
 
 static void
-copyVramToHost(void *host_addr, const void *device_addr, size_t len) {
+copyVramToHost(void *host_addr, const void *device_addr, size_t len, int dev_id) {
     if (neuronCoreCount() > 0) {
         CHECK_NEURON_ERROR(
             neuronMemcpy(host_addr, (void *)device_addr, len, neuronMemcpyDeviceToHost),
@@ -1005,12 +1254,22 @@ copyVramToHost(void *host_addr, const void *device_addr, size_t len) {
         return;
     }
 #if HAVE_CUDA
+    if (dev_id >= 0) {
+        CHECK_CUDA_ERROR(cudaSetDevice(dev_id), "cudaSetDevice failed before cudaMemcpy");
+    }
     CHECK_CUDA_ERROR(cudaMemcpy(host_addr, (void *)device_addr, len, cudaMemcpyDeviceToHost),
                      "cudaMemcpy failed");
 #elif HAVE_ROCM
+    if (dev_id >= 0) {
+        CHECK_CUDA_ERROR(hipSetDevice(dev_id), "hipSetDevice failed before hipMemcpy");
+    }
     CHECK_CUDA_ERROR(hipMemcpy(host_addr, (void *)device_addr, len, hipMemcpyDeviceToHost),
                      "hipMemcpy failed");
 #else
+    (void)host_addr;
+    (void)device_addr;
+    (void)len;
+    (void)dev_id;
     std::cerr << "VRAM not supported without CUDA, ROCm or Neuron" << std::endl;
     exit(EXIT_FAILURE);
 #endif
@@ -1155,7 +1414,7 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
                             exit(EXIT_FAILURE);
                         }
                         is_allocated = true;
-                        copyVramToHost(addr, (void *)iov.addr, len);
+                        copyVramToHost(addr, (void *)iov.addr, len, iov.devId);
                     } else {
                         addr = (void *)iov.addr;
                     }
@@ -1237,7 +1496,7 @@ xferBenchUtils::checkConsistency(std::vector<std::vector<xferBenchIOV>> &iov_lis
                      xferBenchConfig::initiator_seg_type == XFERBENCH_SEG_TYPE_VRAM)) {
                     addr = calloc(1, len);
                     is_allocated = true;
-                    copyVramToHost(addr, (void *)iov.addr, len);
+                    copyVramToHost(addr, (void *)iov.addr, len, iov.devId);
                 } else if ((xferBenchConfig::op_type == XFERBENCH_OP_WRITE &&
                             xferBenchConfig::target_seg_type == XFERBENCH_SEG_TYPE_DRAM) ||
                            (xferBenchConfig::op_type == XFERBENCH_OP_READ &&
@@ -1351,8 +1610,12 @@ xferBenchUtils::printStats(bool is_target,
         per_thread_iter /= xferBenchConfig::large_blk_iter_ftr;
     }
 
-    // Targets don't participate in reduction - they have no throughput to contribute
+    // Targets contribute 0.0 so global collective reduceSumDouble completes across all ranks
+    // (required for symmetric/asymmetric ETCD, ASIO, and MPI runtimes).
     if (is_target && IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
+        double zero = 0.0;
+        double unused = 0.0;
+        rt->reduceSumDouble(&zero, &unused, 0);
         return;
     }
 
@@ -1728,6 +1991,23 @@ xferMetricStats::avg() const {
         return 0;
     }
     return std::accumulate(samples.begin(), samples.end(), 0.0) / samples.size();
+}
+
+double
+xferMetricStats::p50() {
+    if (samples.empty()) {
+        return 0;
+    }
+    std::sort(samples.begin(), samples.end());
+    const size_t n = samples.size();
+    if (n == 1) {
+        return samples[0];
+    }
+    const double pos = 0.5 * static_cast<double>(n - 1);
+    const size_t lo = static_cast<size_t>(pos);
+    const size_t hi = (pos > static_cast<double>(lo)) ? (lo + 1) : lo;
+    const double frac = pos - static_cast<double>(lo);
+    return samples[lo] + frac * (samples[hi] - samples[lo]);
 }
 
 double

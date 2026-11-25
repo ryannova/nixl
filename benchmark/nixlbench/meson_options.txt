@@ -27,4 +27,8 @@ option('nvshmem_lib_path', type: 'string', value: '', description: 'Path to NVSH
 option('rocm_path', type: 'string', value: '', description: 'Path to the ROCm installation directory (used only when use_rocm=true). Empty falls back to /opt/rocm.')
 option('use_rocm', type: 'boolean', value: false, description: 'Build nixlbench against AMD ROCm/HIP instead of CUDA. Default false; the NVIDIA path is unchanged.')
 option('build_raw_cli', type: 'boolean', value: false, description: 'Build the experimental CLI11-based raw command path')
-option('build_tests', type: 'boolean', value: true, description: 'Build NIXLBench tests for non-release builds')
+option('build_tests', type: 'boolean', value: true, description: 'Build NIXLBench unit tests')
+
+option('enable_mpi', type: 'feature', value: 'auto', description: 'Optional MPI runtime support')
+
+option('mpi_path', type: 'string', value: '', description: 'Optional MPI install prefix')

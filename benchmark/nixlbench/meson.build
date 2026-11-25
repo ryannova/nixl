@@ -167,6 +167,58 @@ else
     message('ETCD C++ client library not found. Disabling ETCD runtime.')
 endif
 
+# Optional MPI runtime (auto-detected from mpi_path, /usr/local/mpi, /opt/hpcx/ompi, or pkg-config)
+mpi_available = false
+mpi_dep = declare_dependency()
+mpi_lib_dir_resolved = ''
+mpi_inc_dir_resolved = ''
+mpi_opt = get_option('enable_mpi')
+if not mpi_opt.disabled()
+    mpi_search_roots = []
+    mpi_user_path = get_option('mpi_path').strip()
+    if mpi_user_path != ''
+        mpi_search_roots += [mpi_user_path]
+    else
+        mpi_search_roots += ['/usr/local/mpi', '/opt/hpcx/ompi']
+    endif
+    foreach root : mpi_search_roots
+        cand_inc = root + '/include'
+        cand_lib = root + '/lib'
+        if fs.exists(cand_inc + '/mpi.h') and fs.exists(cand_lib)
+            mpi_lib_found = cpp.find_library('mpi', dirs: [cand_lib], required: false)
+            if mpi_lib_found.found()
+                mpi_dep = declare_dependency(
+                    compile_args: ['-I' + cand_inc, '-DOMPI_SKIP_MPICXX=1'],
+                    link_args: ['-L' + cand_lib, '-Wl,-rpath,' + cand_lib, '-lmpi'],
+                )
+                mpi_available = true
+                mpi_lib_dir_resolved = cand_lib
+                mpi_inc_dir_resolved = cand_inc
+                message('Found MPI installation at: ' + root)
+                break
+            endif
+        endif
+    endforeach
+    if not mpi_available
+        mpi_sys_dep = dependency('mpi', language: 'c', required: false)
+        if mpi_sys_dep.found()
+            mpi_dep = declare_dependency(
+                dependencies: [mpi_sys_dep],
+                compile_args: ['-DOMPI_SKIP_MPICXX=1'],
+            )
+            mpi_available = true
+            message('Found MPI installation via system dependency.')
+        endif
+    endif
+    if mpi_available
+        add_project_arguments('-DHAVE_MPI', language: 'cpp')
+    elif mpi_opt.enabled()
+        error('enable_mpi=enabled but MPI headers/library could not be found.')
+    else
+        message('MPI not found. Building without optional MPI runtime.')
+    endif
+endif
+
 etcd_inc = etcd_inc_path
 nixl_inc = nixl_path + '/include'
 nvshmem_inc = nvshmem_inc_path
@@ -320,9 +372,26 @@ summary(
         'UCX GPU Device API': ucx_gpu_device_api_available,
         'nvcc available': nvcc_prog.found(),
         'DOCA GPUNETIO found': doca_gpunetio_dep.found(),
+        'MPI runtime': mpi_available,
+        'ETCD runtime': etcd_available,
     },
     section: 'Optional features',
     bool_yn: true)
+
+# Resolve optional git branch/commit stamp for JSON report provenance (never fails without .git)
+git_prog = find_program('git', required: false)
+nixlbench_git_branch = 'feat/nixlbench-m2n-20261125'
+nixlbench_git_commit = 'unknown'
+if git_prog.found()
+    git_rev = run_command(git_prog, '-C', meson.project_source_root(), 'rev-parse', '--short=12', 'HEAD', check: false)
+    if git_rev.returncode() == 0
+        nixlbench_git_commit = git_rev.stdout().strip()
+    endif
+    git_br = run_command(git_prog, '-C', meson.project_source_root(), 'rev-parse', '--abbrev-ref', 'HEAD', check: false)
+    if git_br.returncode() == 0 and git_br.stdout().strip() != 'HEAD'
+        nixlbench_git_branch = git_br.stdout().strip()
+    endif
+endif
 
 # Subprojects
 subdir('src/utils')
@@ -335,23 +404,29 @@ configure_file(
     output: 'config.h',
     configuration: {
         'HAVE_ETCD': etcd_available ? '1' : '0',
+        'HAVE_MPI': mpi_available ? '1' : '0',
         'HAVE_NVSHMEM': nvshmem_available ? '1' : '0',
         'HAVE_CUDA': cuda_available ? '1' : '0',
         'HAVE_ROCM': rocm_available ? '1' : '0',
         'HAVE_CUDA_FABRIC': cuda_fabric_available ? '1' : '0',
         'HAVE_RAW_CLI': raw_cli_available ? '1' : '0',
+        'NIXLBENCH_GIT_BRANCH': '"' + nixlbench_git_branch + '"',
+        'NIXLBENCH_GIT_COMMIT': '"' + nixlbench_git_commit + '"',
     },
     install: true,
     install_dir: get_option('includedir') / 'nixlbench'
 )
 
-deps = [nixl_lib, nixl_build, nixl_serdes, openmp_dep, gflags_dep, tomlplusplus_dep, asio_dep]
+deps = [nixl_lib, nixl_build, nixl_serdes, openmp_dep, gflags_dep, tomlplusplus_dep, asio_dep, dependency('threads', required: true)]
 args = []
 if raw_cli_available
     deps += [cli11_dep]
 endif
 if etcd_available
     deps += [etcd_dep]
+endif
+if mpi_available
+    deps += [mpi_dep]
 endif
 if cuda_available
     deps += [cuda_dep]
@@ -399,9 +474,14 @@ if nvshmem_available
     nvcc_args += args
     nvcc_cmd_files = [
                  meson.current_build_dir() + '/src/utils/libutils.a.p/utils.cpp.o',
+                 meson.current_build_dir() + '/src/utils/libutils.a.p/m2n_planner.cpp.o',
+                 meson.current_build_dir() + '/src/utils/libutils.a.p/m2n_verify.cpp.o',
+                 meson.current_build_dir() + '/src/utils/libutils.a.p/m2n_metrics.cpp.o',
                  meson.current_build_dir() + '/src/runtime/libruntime.a.p/runtime.cpp.o',
+                 meson.current_build_dir() + '/src/runtime/libruntime.a.p/asio_runtime.cpp.o',
                  meson.current_build_dir() + '/src/worker/libworker.a.p/worker.cpp.o',
                  meson.current_build_dir() + '/src/worker/nixl/libnixl_worker.a.p/nixl_worker.cpp.o',
+                 meson.current_build_dir() + '/src/worker/nixl/libnixl_worker.a.p/nixl_m2n_runner.cpp.o',
                  meson.current_build_dir() + '/src/worker/nvshmem/libnvshmemWorker.a.p/nvshmem_worker.cpp.o'
                  ]
 
@@ -413,6 +493,17 @@ if nvshmem_available
         nvcc_args += ['-letcd-cpp-api-core', '-lcpprest']
         etcd_rt = meson.current_build_dir() + '/src/runtime/etcd/libetcd_rt.a.p/etcd_rt.cpp.o'
         nvcc_cmd_files += etcd_rt
+    endif
+
+    if mpi_available
+        if mpi_inc_dir_resolved != ''
+            nvcc_args += ['-I' + mpi_inc_dir_resolved]
+        endif
+        if mpi_lib_dir_resolved != ''
+            nvcc_args += ['-L' + mpi_lib_dir_resolved, '-Xlinker', '-rpath=' + mpi_lib_dir_resolved]
+        endif
+        nvcc_args += ['-lmpi']
+        nvcc_cmd_files += meson.current_build_dir() + '/src/runtime/mpi/libmpi_rt.a.p/mpi_rt.cpp.o'
     endif
 
     nvcc_command = [nvcc, nvcc_args, '-o', '@OUTPUT@', '@INPUT@']
@@ -436,10 +527,6 @@ else
                 install_dir: get_option('bindir'))
 endif
 
-if get_option('build_tests') and get_option('buildtype') != 'release'
-    if raw_cli_available
-        subdir('tests')
-    else
-        message('Skipping raw CLI tests because the raw command path is not built.')
-    endif
+if get_option('build_tests')
+    subdir('tests')
 endif

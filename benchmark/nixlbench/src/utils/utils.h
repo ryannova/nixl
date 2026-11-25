@@ -84,6 +84,7 @@
 // Runtime types
 #define XFERBENCH_RT_ETCD "ETCD"
 #define XFERBENCH_RT_ASIO "ASIO"
+#define XFERBENCH_RT_MPI "MPI"
 
 // Backend types
 #define XFERBENCH_BACKEND_UCX "UCX"
@@ -124,6 +125,11 @@
 #define XFERBENCH_SCHEME_ONE_TO_MANY "onetomany"
 #define XFERBENCH_SCHEME_MANY_TO_ONE "manytoone"
 #define XFERBENCH_SCHEME_TP "tp"
+#define XFERBENCH_SCHEME_MANY_TO_MANY "manytomany"
+
+// M-to-N pattern types (for scheme=manytomany)
+#define XFERBENCH_M2N_PATTERN_ALL_TO_ALL "all_to_all"
+#define XFERBENCH_M2N_PATTERN_RESHARD "reshard"
 
 // Operation types
 #define XFERBENCH_OP_READ "READ"
@@ -153,6 +159,7 @@
 #define IS_PAIRWISE_AND_MG()                                 \
     (XFERBENCH_SCHEME_PAIRWISE == xferBenchConfig::scheme && \
      XFERBENCH_MODE_MG == xferBenchConfig::mode)
+#define IS_MANY_TO_MANY() (XFERBENCH_SCHEME_MANY_TO_MANY == xferBenchConfig::scheme)
 
 class xferBenchConfig {
 public:
@@ -181,8 +188,20 @@ public:
     static size_t progress_threads;
     static std::string device_list;
     static std::string etcd_endpoints;
-    static std::string asio_address; // IPv4
+    static std::string asio_address; // IPv4 or hostname
+    static std::string asio_server_ip; // Optional alias overriding asio_address
     static uint16_t asio_port;
+    static int asio_rank; // -1 for auto-assign, or explicit 0..(M+N-1)
+    static double asio_connect_timeout_sec;
+    static double asio_recv_timeout_sec;
+    static std::string m2n_pattern; // all_to_all | reshard
+    static double xfer_timeout_sec;
+    static double baseline_bw_gbps;
+    static std::string json_output;
+    static double soak_duration_sec;
+    static double soak_report_interval_sec;
+    static int soak_check_every;
+    static uint64_t verify_salt;
     static std::string randomize_location_mode;
     static uint64_t randomize_location_mode_seed;
     static std::string benchmark_group;
@@ -293,11 +312,21 @@ public:
     double
     avg() const;
     double
+    p50();
+    double
     p90();
     double
     p95();
     double
     p99();
+    size_t
+    count() const {
+        return samples.size();
+    }
+    const std::vector<double> &
+    values() const {
+        return samples;
+    }
 
     void
     add(double value);

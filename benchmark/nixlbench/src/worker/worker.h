@@ -26,9 +26,14 @@
 #include <variant>
 #include <memory>
 
+namespace nixlbench::m2n {
+struct BenchmarkReport;
+} // namespace nixlbench::m2n
+
 class xferBenchWorker {
     protected:
         std::string name;
+        bool is_initiator_role = true;
         xferBenchRT *rt;
         static std::atomic<int> terminate;
 
@@ -37,6 +42,8 @@ class xferBenchWorker {
         virtual ~xferBenchWorker();
 
         std::string getName() const;
+        int getRank() const;
+        int getSize() const;
         bool isMasterRank();
         bool isInitiator();
         bool isTarget();
@@ -64,6 +71,11 @@ class xferBenchWorker {
         transfer(size_t block_size,
                  const std::vector<std::vector<xferBenchIOV>> &local_iov_lists,
                  const std::vector<std::vector<xferBenchIOV>> &remote_iov_lists) = 0;
+
+        // M-to-N benchmark runner (implemented by NIXL worker for scheme=manytomany).
+        virtual int
+        runManyToManySweep(const std::vector<std::vector<xferBenchIOV>> &iov_lists,
+                           nixlbench::m2n::BenchmarkReport &report);
 };
 
 #endif // NIXL_BENCHMARK_NIXLBENCH_SRC_WORKER_WORKER_H

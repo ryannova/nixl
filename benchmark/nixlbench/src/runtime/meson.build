@@ -16,27 +16,37 @@
 runtime_sources = [
   'runtime.cpp',
   'runtime.h',
+  'asio_runtime.cpp',
+  'asio_runtime.h',
 ]
 
 # Create a runtime-specific include directory
 runtime_inc = include_directories('.')
 
+threads_dep = dependency('threads', required: true)
+
 # Use the utils_lib directly instead of trying to get it as a dependency
 runtime_lib = static_library('runtime',
   runtime_sources,
   include_directories: [inc_dir, runtime_inc],
+  dependencies: [asio_dep, threads_dep],
   install: true,
 )
 
 nixlbench_runtimes = [runtime_lib]
-rt_deps = []
+rt_deps = [asio_dep, threads_dep]
 rt_inc_deps = []
 # Include subdirectories
 if etcd_available
     subdir('etcd')
     nixlbench_runtimes += etcd_rt_lib
-    rt_deps = etcd_dep
+    rt_deps += [etcd_dep]
     rt_inc_deps += etcd_inc
+endif
+if mpi_available
+    subdir('mpi')
+    nixlbench_runtimes += mpi_rt_lib
+    rt_deps += [mpi_dep]
 endif
 
 runtime_interface = declare_dependency(

@@ -19,6 +19,7 @@
 #include <iostream>
 #include <nixl.h>
 #include <sys/time.h>
+#include "utils/m2n_metrics.h"
 #include "utils/utils.h"
 #if HAVE_RAW_CLI
 #include "utils/raw_cli.h"
@@ -112,7 +113,9 @@ static std::vector<std::vector<xferBenchIOV>> createTransferDescLists(xferBenchW
 
 static int processBatchSizes(xferBenchWorker &worker,
                              std::vector<std::vector<xferBenchIOV>> &iov_lists,
-                             size_t block_size, int num_threads) {
+                             size_t block_size,
+                             int num_threads,
+                             nixlbench::m2n::BenchmarkReport *report) {
     for (size_t batch_size = xferBenchConfig::start_batch_size;
          !worker.signaled() &&
              batch_size <= xferBenchConfig::max_batch_size;
@@ -151,8 +154,53 @@ static int processBatchSizes(xferBenchWorker &worker,
                 return EXIT_FAILURE;
             }
 
-            xferBenchUtils::printStats(
-                false, block_size, batch_size, std::get<xferBenchStats>(result));
+            auto stats_val = std::get<xferBenchStats>(result);
+            xferBenchUtils::printStats(false, block_size, batch_size, stats_val);
+
+            if (report != nullptr && worker.isMasterRank()) {
+                int total_iter = xferBenchConfig::num_iter;
+                if (block_size > LARGE_BLOCK_SIZE) {
+                    total_iter /= xferBenchConfig::large_blk_iter_ftr;
+                }
+                size_t total_bytes = block_size * batch_size * static_cast<size_t>(total_iter);
+                if (IS_PAIRWISE_AND_MG() ||
+                    (IS_PAIRWISE_AND_SG() && xferBenchConfig::num_initiator_dev > 1 &&
+                     worker.getSize() == 1)) {
+                    total_bytes *= static_cast<size_t>(xferBenchConfig::num_initiator_dev);
+                }
+                const double dur_sec = stats_val.total_duration.avg() / 1e6;
+                const double bw_gbps = nixlbench::m2n::computeBandwidthGbps(total_bytes, dur_sec);
+
+                nixlbench::m2n::SizeResult sr;
+                sr.block_size_bytes = block_size;
+                sr.batch_size = batch_size;
+                sr.pattern = xferBenchConfig::scheme;
+                sr.logical_bytes_per_iter = block_size * batch_size;
+                sr.warmup_iters = xferBenchConfig::warmup_iter;
+                sr.timed_iters = static_cast<uint64_t>(total_iter);
+                sr.total_bytes = total_bytes;
+                sr.makespan_wall_sec = dur_sec;
+                sr.avg_rank_bw_gbps = bw_gbps;
+                sr.min_rank_bw_gbps = bw_gbps;
+                sr.max_rank_bw_gbps = bw_gbps;
+                sr.sum_rank_bw_gbps = bw_gbps;
+                sr.aggregate_goodput_gbps = bw_gbps;
+                sr.baseline_bw_gbps = xferBenchConfig::baseline_bw_gbps;
+                if (xferBenchConfig::baseline_bw_gbps > 0.0) {
+                    sr.baseline_ratio = bw_gbps / xferBenchConfig::baseline_bw_gbps;
+                }
+                sr.prepare_latency =
+                    nixlbench::m2n::summarizeLatency(stats_val.prepare_duration.values());
+                sr.post_latency =
+                    nixlbench::m2n::summarizeLatency(stats_val.post_duration.values());
+                sr.transfer_latency =
+                    nixlbench::m2n::summarizeLatency(stats_val.transfer_duration.values());
+                sr.local_latency = sr.transfer_latency;
+                sr.makespan_latency = sr.transfer_latency;
+                sr.consistency.enabled = xferBenchConfig::check_consistency;
+                sr.consistency.passed = true;
+                report->results.push_back(std::move(sr));
+            }
         }
     }
 
@@ -182,6 +230,72 @@ createWorker() {
     }
 }
 } // namespace
+
+static nixlbench::m2n::BenchmarkReport
+buildInitialReport(int world_size) {
+    nixlbench::m2n::BenchmarkReport rep;
+    rep.nixlbench_version = "1.5.2";
+    rep.upstream_base_tag = "v1.5.2";
+#ifdef NIXLBENCH_GIT_BRANCH
+    rep.fork_branch = NIXLBENCH_GIT_BRANCH;
+#endif
+#ifdef NIXLBENCH_GIT_COMMIT
+    rep.git_commit = NIXLBENCH_GIT_COMMIT;
+#endif
+    rep.timestamp_utc = nixlbench::m2n::currentUtcTimestamp();
+
+    auto &c = rep.config;
+    c.runtime_type = xferBenchConfig::runtime_type;
+    c.backend = xferBenchConfig::backend;
+    c.worker_type = xferBenchConfig::worker_type;
+    c.scheme = xferBenchConfig::scheme;
+    c.mode = xferBenchConfig::mode;
+    c.m2n_pattern = IS_MANY_TO_MANY() ? xferBenchConfig::m2n_pattern : xferBenchConfig::scheme;
+    c.op_type = xferBenchConfig::op_type;
+    c.initiator_seg_type = xferBenchConfig::initiator_seg_type;
+    c.target_seg_type = xferBenchConfig::target_seg_type;
+    c.device_list = xferBenchConfig::device_list;
+    c.num_initiator_dev = xferBenchConfig::num_initiator_dev;
+    c.num_target_dev = xferBenchConfig::num_target_dev;
+    c.world_size = world_size;
+    c.total_buffer_size = xferBenchConfig::total_buffer_size;
+    c.start_block_size = xferBenchConfig::start_block_size;
+    c.max_block_size = xferBenchConfig::max_block_size;
+    c.start_batch_size = xferBenchConfig::start_batch_size;
+    c.max_batch_size = xferBenchConfig::max_batch_size;
+    c.num_iter = xferBenchConfig::num_iter;
+    c.warmup_iter = xferBenchConfig::warmup_iter;
+    c.large_blk_iter_ftr = xferBenchConfig::large_blk_iter_ftr;
+    c.num_threads = xferBenchConfig::num_threads;
+    c.pipeline_depth = xferBenchConfig::pipeline_depth;
+    c.enable_pt = xferBenchConfig::enable_pt;
+    c.progress_threads = xferBenchConfig::progress_threads;
+    c.enable_vmm = xferBenchConfig::enable_vmm;
+    c.use_hugepages = xferBenchConfig::use_hugepages;
+    c.recreate_xfer = xferBenchConfig::recreate_xfer;
+    c.prepared_xfer = xferBenchConfig::prepared_xfer;
+    c.check_consistency = xferBenchConfig::check_consistency;
+    c.verify_salt = xferBenchConfig::verify_salt;
+    c.xfer_timeout_sec = xferBenchConfig::xfer_timeout_sec;
+    c.baseline_bw_gbps = xferBenchConfig::baseline_bw_gbps;
+    c.soak_duration_sec = xferBenchConfig::soak_duration_sec;
+    c.soak_report_interval_sec = xferBenchConfig::soak_report_interval_sec;
+    c.soak_check_every = xferBenchConfig::soak_check_every;
+    return rep;
+}
+
+static void
+flushJsonReportIfRequested(xferBenchWorker &worker, const nixlbench::m2n::BenchmarkReport &report) {
+    if (xferBenchConfig::json_output.empty() || !worker.isMasterRank()) {
+        return;
+    }
+    std::string err;
+    if (!nixlbench::m2n::writeReportJsonFile(xferBenchConfig::json_output, report, err)) {
+        std::cerr << "Warning: " << err << std::endl;
+    } else {
+        std::cout << "Wrote JSON metrics report to " << xferBenchConfig::json_output << std::endl;
+    }
+}
 
 static int
 runBenchmark() {
@@ -214,6 +328,24 @@ runBenchmark() {
         return EXIT_FAILURE;
     }
 
+    auto report = buildInitialReport(worker_ptr->getSize());
+
+    if (IS_MANY_TO_MANY()) {
+        if (worker_ptr->isMasterRank() && !xferBenchConfig::plugin_parameters) {
+            xferBenchConfig::printConfig();
+        }
+        ret = worker_ptr->runManyToManySweep(iov_lists, report);
+        flushJsonReportIfRequested(*worker_ptr, report);
+        if (0 != ret) {
+            return EXIT_FAILURE;
+        }
+        ret = worker_ptr->synchronize(true);
+        if (0 != ret) {
+            return EXIT_FAILURE;
+        }
+        return worker_ptr->signaled() ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
+
     if (worker_ptr->isInitiator() && worker_ptr->isMasterRank()) {
         if (!xferBenchConfig::plugin_parameters) {
             xferBenchConfig::printConfig();
@@ -221,15 +353,20 @@ runBenchmark() {
         xferBenchUtils::printStatsHeader();
     }
 
+    nixlbench::m2n::BenchmarkReport *rep_ptr =
+        xferBenchConfig::json_output.empty() ? nullptr : &report;
     for (size_t block_size = xferBenchConfig::start_block_size;
          !worker_ptr->signaled() &&
          block_size <= xferBenchConfig::max_block_size;
          block_size *= 2) {
-        ret = processBatchSizes(*worker_ptr, iov_lists, block_size, num_threads);
+        ret = processBatchSizes(*worker_ptr, iov_lists, block_size, num_threads, rep_ptr);
         if (0 != ret) {
+            flushJsonReportIfRequested(*worker_ptr, report);
             return EXIT_FAILURE;
         }
     }
+
+    flushJsonReportIfRequested(*worker_ptr, report);
 
     ret = worker_ptr->synchronize(true); // Make sure environment is not used anymore
     if (0 != ret) {

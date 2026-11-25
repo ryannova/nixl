@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <cstring>
+#include <set>
 #include <etcd/SyncClient.hpp>
 #include <etcd/KeepAlive.hpp>
 #include <etcd/Response.hpp>
@@ -31,6 +32,20 @@
 namespace {
 // Lease TTL in seconds: rank key auto-expires this long after the last keepalive.
 constexpr int lease_ttl_s = 30;
+constexpr auto kEtcdWaitTimeout = std::chrono::seconds(180);
+constexpr auto kEtcdInitialPollDelay = std::chrono::milliseconds(20);
+constexpr auto kEtcdMaxPollDelay = std::chrono::milliseconds(500);
+
+inline std::chrono::milliseconds
+nextPollDelay(std::chrono::milliseconds cur) {
+    return std::min(cur * 2, kEtcdMaxPollDelay);
+}
+
+enum EtcdReduceOp {
+    ETCD_REDUCE_SUM = 0,
+    ETCD_REDUCE_MAX = 1,
+    ETCD_REDUCE_MIN = 2,
+};
 } // namespace
 
 // ETCD Runtime implementation
@@ -46,6 +61,8 @@ xferBenchEtcdRT::xferBenchEtcdRT(const std::string &benchmark_group,
     // Initialize other members
     namespace_prefix = "xferbench/" + benchmark_group + "/"; // Namespace for XFER benchmark
     barrier_gen = 0;
+    reduce_gen = 0;
+    bcast_gen = 0;
     my_rank = -1; // Will be set in setup()
 
     // Client will be initialized in setup()
@@ -213,19 +230,19 @@ int xferBenchEtcdRT::sendInt(int* buffer, int dest_rank) {
         std::string value_str = std::to_string(*buffer);
         client->put(msg_key, value_str);
 
-        int retries = 0;
+        const auto deadline = std::chrono::steady_clock::now() + kEtcdWaitTimeout;
+        auto delay = kEtcdInitialPollDelay;
         bool ack_received = false;
 
-        while (!ack_received && should_retry(retries)) {
+        while (!ack_received && !error() && std::chrono::steady_clock::now() < deadline) {
             auto ack_response = client->get(ack_key);
             if (ack_response.error_code() == 0 && ack_response.value().as_string() == "received") {
                 ack_received = true;
                 // Clean up the acknowledgment
                 client->rm(ack_key);
             } else {
-                // Wait and retry
-                std::this_thread::sleep_for(std::chrono::seconds(3));
-                retries++;
+                std::this_thread::sleep_for(delay);
+                delay = nextPollDelay(delay);
             }
         }
 
@@ -247,10 +264,11 @@ int xferBenchEtcdRT::recvInt(int* buffer, int src_rank) {
     std::string ack_key = msg_key + "/ack";
 
     // Poll until the data is available (blocking)
-    int retries = 0;
+    const auto deadline = std::chrono::steady_clock::now() + kEtcdWaitTimeout;
+    auto delay = kEtcdInitialPollDelay;
     bool data_received = false;
 
-    while (!data_received && should_retry(retries)) {
+    while (!data_received && !error() && std::chrono::steady_clock::now() < deadline) {
         auto response = client->get(msg_key);
         if (response.error_code() == 0) {
             // Get the value directly as a string
@@ -260,13 +278,11 @@ int xferBenchEtcdRT::recvInt(int* buffer, int src_rank) {
                 // Convert string to integer
                 *buffer = std::stoi(value_str);
 
-                // Send acknowledgment
+                // Delete msg_key BEFORE writing ack_key so sender can immediately send again
+                // without risking overwriting/racing on the same key.
+                client->rm(msg_key);
                 client->put(ack_key, "received");
                 data_received = true;
-
-                // Delete the message after we've acknowledged it
-                std::this_thread::sleep_for(std::chrono::seconds(1)); // Brief delay
-                client->rm(msg_key);
 
                 return 0;
             }
@@ -275,9 +291,8 @@ int xferBenchEtcdRT::recvInt(int* buffer, int src_rank) {
                 return -1;
             }
         } else {
-            // Wait and retry
-            std::this_thread::sleep_for(std::chrono::seconds(3));
-            retries++;
+            std::this_thread::sleep_for(delay);
+            delay = nextPollDelay(delay);
         }
     }
 
@@ -306,19 +321,19 @@ int xferBenchEtcdRT::sendChar(char* buffer, size_t count, int dest_rank) {
             std::to_string(my_rank) + ":" + std::to_string(dest_rank) + ":" + std::to_string(count);
         client->put(msg_key, meta);
 
-        int retries = 0;
+        const auto deadline = std::chrono::steady_clock::now() + kEtcdWaitTimeout;
+        auto delay = kEtcdInitialPollDelay;
         bool ack_received = false;
 
-        while (!ack_received && should_retry(retries)) {
+        while (!ack_received && !error() && std::chrono::steady_clock::now() < deadline) {
             auto ack_response = client->get(ack_key);
             if (ack_response.error_code() == 0 && ack_response.value().as_string() == "received") {
                 ack_received = true;
                 // Clean up the acknowledgment
                 client->rm(ack_key);
             } else {
-                // Wait and retry
-                std::this_thread::sleep_for(std::chrono::seconds(3));
-                retries++;
+                std::this_thread::sleep_for(delay);
+                delay = nextPollDelay(delay);
             }
         }
 
@@ -341,10 +356,11 @@ int xferBenchEtcdRT::recvChar(char* buffer, size_t count, int src_rank) {
     std::string ack_key = msg_key + "/ack";
 
     // Poll until the data is available (blocking)
-    int retries = 0;
+    const auto deadline = std::chrono::steady_clock::now() + kEtcdWaitTimeout;
+    auto delay = kEtcdInitialPollDelay;
     bool data_received = false;
 
-    while (!data_received && should_retry(retries)) {
+    while (!data_received && !error() && std::chrono::steady_clock::now() < deadline) {
         // First check if metadata exists
         auto meta_response = client->get(msg_key);
         if (meta_response.error_code() == 0) {
@@ -358,22 +374,18 @@ int xferBenchEtcdRT::recvChar(char* buffer, size_t count, int src_rank) {
                 size_t copy_size = std::min(data_str.size(), count);
                 std::copy(data_str.begin(), data_str.begin() + copy_size, buffer);
 
-                // Send acknowledgment
-                client->put(ack_key, "received");
-                data_received = true;
-
-                // Delete the message after we've acknowledged it
-                std::this_thread::sleep_for(std::chrono::seconds(1)); // Brief delay
+                // Delete payload keys before acknowledging so sender can reuse this slot safely.
                 client->rm(data_key);
                 client->rm(msg_key);
+                client->put(ack_key, "received");
+                data_received = true;
 
                 return 0;
             }
         }
 
-        // Wait and retry
-        std::this_thread::sleep_for(std::chrono::seconds(3));
-        retries++;
+        std::this_thread::sleep_for(delay);
+        delay = nextPollDelay(delay);
     }
 
     if (!data_received) {
@@ -384,83 +396,83 @@ int xferBenchEtcdRT::recvChar(char* buffer, size_t count, int src_rank) {
     return 0;
 }
 
-int xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, int dest_rank) {
+int
+xferBenchEtcdRT::reduceDoubleImpl(int op_mode,
+                                  double *local_value,
+                                  double *global_value,
+                                  int dest_rank) {
     try {
-        // Use a deterministic key based on dest_rank to avoid collisions
-        std::string reduce_key = makeKey("reduce/dest-" + std::to_string(dest_rank));
+        if (global_size <= 1) {
+            *global_value = *local_value;
+            return 0;
+        }
+        const uint64_t gen = reduce_gen++;
+        std::string reduce_key =
+            makeKey("reduce/g" + std::to_string(gen) + "/dest-" + std::to_string(dest_rank));
         std::string value_key = reduce_key + "/rank-" + std::to_string(my_rank);
 
-        // Contribute our value directly as a string
-        std::stringstream ss;
-        ss << std::fixed << std::setprecision(16) << *local_value;
-        client->put(value_key, ss.str());
-
-        // If we are the destination rank, collect and reduce
-        if (my_rank == dest_rank) {
-            // Initialize the global value with our value
-            *global_value = *local_value;
-
-            // Wait for all contributions
-            int received = 0;
-            int expected;
-            // For pairwise scheme with multiple devices, only initiator processes contribute
-            // In pairwise scheme: global_size = num_initiator_dev + num_target_dev
-            // Only initiators participate in reduction, so we expect (num_initiator_dev - 1)
-            // contributions
-            if (global_size > 2) {
-                // Assume pairwise scheme with equal initiators and targets
-                expected = (global_size / 2) - 1; // Only other initiators
-            } else {
-                expected = global_size - 1; // Fallback for simple 2-process case
-            }
-            int retries = 0;
-
-            while (received < expected && should_retry(retries, 30)) {
-                auto response = client->ls(reduce_key);
-                if (response.error_code() == 0) {
-                    for (const auto &kv : response.keys()) {
-                        // Skip our own contribution
-                        std::string key = kv;
-                        if (key == value_key) {
-                            continue;
-                        }
-
-                        // Get the contribution data as a string
-                        auto get_response = client->get(key);
-                        if (get_response.error_code() == 0) {
-                            // Convert string directly to double
-                            std::string value_str = get_response.value().as_string();
-                            double contrib_value = std::stod(value_str);
-
-                            // Add to the global value
-                            *global_value += contrib_value;
-
-                            // Remove this contribution
-                            client->rm(key);
-                            received++;
-                        }
-                    }
-                }
-
-                if (received < expected) {
-                    std::this_thread::sleep_for(std::chrono::seconds(3));
-                    retries++;
-                }
-            }
-
-            // Clean up
-            client->rmdir(reduce_key, true);
-
-            if (received < expected) {
-                std::cerr << "Timeout waiting for reduction contributions (got " << received << "/"
-                          << expected << " contributions)" << std::endl;
-                return -1;
-            }
-        } else {
-            // Non-destination ranks just wait a bit to ensure their contribution is processed
-            std::this_thread::sleep_for(std::chrono::seconds(1));
+        // If we are NOT the destination rank, publish our generation-scoped contribution.
+        if (my_rank != dest_rank) {
+            std::stringstream ss;
+            ss << std::fixed << std::setprecision(16) << *local_value;
+            client->put(value_key, ss.str());
+            return 0;
         }
 
+        // Destination rank gathers contributions from ALL other (global_size - 1) ranks,
+        // supporting arbitrary symmetric/asymmetric M:N topologies.
+        double acc = *local_value;
+        const int expected = global_size - 1;
+        std::set<std::string> seen;
+        const auto deadline = std::chrono::steady_clock::now() + kEtcdWaitTimeout;
+        auto delay = kEtcdInitialPollDelay;
+
+        const std::string reduce_prefix = reduce_key + "/";
+        while (static_cast<int>(seen.size()) < expected && !error() &&
+               std::chrono::steady_clock::now() < deadline) {
+            auto response = client->ls(reduce_prefix);
+            bool made_progress = false;
+            if (response.error_code() == 0) {
+                for (const auto &key : response.keys()) {
+                    if (key == value_key || seen.count(key) > 0) {
+                        continue;
+                    }
+                    auto get_response = client->get(key);
+                    if (get_response.error_code() == 0) {
+                        const double contrib_value =
+                            std::stod(get_response.value().as_string());
+                        if (op_mode == ETCD_REDUCE_SUM) {
+                            acc += contrib_value;
+                        } else if (op_mode == ETCD_REDUCE_MAX) {
+                            acc = std::max(acc, contrib_value);
+                        } else if (op_mode == ETCD_REDUCE_MIN) {
+                            acc = std::min(acc, contrib_value);
+                        }
+                        client->rm(key);
+                        seen.insert(key);
+                        made_progress = true;
+                    }
+                }
+            }
+
+            if (static_cast<int>(seen.size()) < expected) {
+                if (made_progress) {
+                    delay = kEtcdInitialPollDelay;
+                } else {
+                    std::this_thread::sleep_for(delay);
+                    delay = nextPollDelay(delay);
+                }
+            }
+        }
+
+        client->rmdir(reduce_prefix, true);
+
+        if (static_cast<int>(seen.size()) < expected) {
+            std::cerr << "Timeout waiting for reduction contributions (got " << seen.size() << "/"
+                      << expected << " contributions)" << std::endl;
+            return -1;
+        }
+        *global_value = acc;
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Error in reduce operation: " << e.what() << std::endl;
@@ -468,8 +480,21 @@ int xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, 
     }
 }
 
+int xferBenchEtcdRT::reduceSumDouble(double *local_value, double *global_value, int dest_rank) {
+    return reduceDoubleImpl(ETCD_REDUCE_SUM, local_value, global_value, dest_rank);
+}
+
+int xferBenchEtcdRT::reduceMaxDouble(double *local_value, double *global_value, int dest_rank) {
+    return reduceDoubleImpl(ETCD_REDUCE_MAX, local_value, global_value, dest_rank);
+}
+
+int xferBenchEtcdRT::reduceMinDouble(double *local_value, double *global_value, int dest_rank) {
+    return reduceDoubleImpl(ETCD_REDUCE_MIN, local_value, global_value, dest_rank);
+}
+
 int
 xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
+    (void)finishing;
     int count = 0;
     std::string barrier_suffix = "barrier/" + barrier_id + "/" + std::to_string(barrier_gen);
     std::string barrier_key = namespace_prefix + barrier_suffix + "/";
@@ -481,15 +506,17 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
             throw std::runtime_error("put");
         }
 
-        for (auto retries = 0; should_retry(retries); ++retries) {
-            auto resp = client->ls(barrier_key);
-            if (resp.error_code()) {
+        const auto deadline = std::chrono::steady_clock::now() + kEtcdWaitTimeout;
+        auto delay = kEtcdInitialPollDelay;
+        while (!error() && std::chrono::steady_clock::now() < deadline) {
+            auto ls_resp = client->ls(barrier_key);
+            if (ls_resp.error_code()) {
                 break;
             }
 
-            count = resp.keys().size();
+            count = static_cast<int>(ls_resp.keys().size());
             if (count == 0 || // rank 0 observed completion and deleted the barrier
-                count == (int)global_size) {
+                count == global_size) {
                 if (my_rank == 0) {
                     // Only one of them needs to cleanup
                     client->rmdir(barrier_key, true);
@@ -497,7 +524,8 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
                 return 0;
             }
 
-            std::this_thread::sleep_for(std::chrono::seconds(3));
+            std::this_thread::sleep_for(delay);
+            delay = nextPollDelay(delay);
         }
 
         throw std::runtime_error("wait");
@@ -515,9 +543,12 @@ xferBenchEtcdRT::barrier(const std::string &barrier_id, const bool finishing) {
 
 int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
     try {
-        // Create a unique key for this broadcast operation
-        std::string bcast_key  = makeKey("bcast/int", root_rank);
-        std::string barrier_id = "bcast_int_" + std::to_string(root_rank);
+        // Create a generation-scoped key for this broadcast operation
+        const uint64_t gen = bcast_gen++;
+        std::string bcast_key =
+            makeKey("bcast/g" + std::to_string(gen) + "/int", root_rank);
+        std::string barrier_id =
+            "bcast_int_" + std::to_string(gen) + "_" + std::to_string(root_rank);
 
         // First phase: root process puts the value in etcd
         if (my_rank == root_rank) {
@@ -527,14 +558,17 @@ int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
         }
 
         // Synchronize to ensure the value is written before non-root processes try to read it
-        barrier(barrier_id + "_write");
+        if (barrier(barrier_id + "_write") != 0) {
+            return -1;
+        }
 
         // Second phase: non-root processes read the value
         if (my_rank != root_rank) {
-            int retries = 0;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            auto delay = kEtcdInitialPollDelay;
             bool data_received = false;
 
-            while (!data_received && should_retry(retries, 10)) {
+            while (!data_received && !error() && std::chrono::steady_clock::now() < deadline) {
                 auto response = client->get(bcast_key);
                 if (response.error_code() == 0) {
                     std::string value_str = response.value().as_string();
@@ -546,7 +580,8 @@ int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
                         } else {
                             std::cerr << "Received data size (" << value_str.size()
                                       << ") is smaller than expected (" << count * sizeof(int) << ")" << std::endl;
-                            retries++;
+                            std::this_thread::sleep_for(delay);
+                            delay = nextPollDelay(delay);
                         }
                     }
                     catch (const std::exception &e) {
@@ -554,8 +589,8 @@ int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
                         return -1;
                     }
                 } else {
-                    std::this_thread::sleep_for(std::chrono::seconds(1));
-                    retries++;
+                    std::this_thread::sleep_for(delay);
+                    delay = nextPollDelay(delay);
                 }
             }
 
@@ -567,7 +602,9 @@ int xferBenchEtcdRT::broadcastInt(int* buffer, size_t count, int root_rank) {
         }
 
         // Synchronize to ensure all processes have read the value before cleaning up
-        barrier(barrier_id + "_read");
+        if (barrier(barrier_id + "_read") != 0) {
+            return -1;
+        }
 
         // Clean up
         if (my_rank == root_rank) {

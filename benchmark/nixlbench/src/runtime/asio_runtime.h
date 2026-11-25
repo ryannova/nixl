@@ -18,339 +18,232 @@
 #ifndef NIXL_BENCHMARK_NIXLBENCH_SRC_RUNTIME_ASIO_RUNTIME_H
 #define NIXL_BENCHMARK_NIXLBENCH_SRC_RUNTIME_ASIO_RUNTIME_H
 
-#include <algorithm>
 #include <atomic>
-#include <cassert>
-#include <chrono>
-#include <cstdlib>
-#include <cstring>
-#include <exception>
-#include <iostream>
-#include <list>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <map>
 #include <memory>
-#include <stdexcept>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <asio.hpp>
 
-#include "runtime.h"
+#include "runtime/runtime.h"
 
-enum class asio_msg_type_t : char {
-    INTEGER = 'i',
-    INTEGER_ARRAY = 'a',
-    STRING = 's',
-    REDUCE = 'r',
-    BARRIER = 'b'
-};
-
-struct xferBenchAsioIncoming {
-    asio_msg_type_t type;
-    std::string data;
-};
-
+// N-rank star/hub ASIO control-plane runtime.
+// Rank 0 acts as the TCP coordinator hub (acceptor). Ranks 1..(world_size-1)
+// connect to rank 0 and route point-to-point, broadcast, barrier, and reduce
+// messages through the hub. Preserves backward compatibility with 2-rank
+// pairwise invocations when constructed via the 2-argument constructor.
 class xferBenchAsioRT : public xferBenchRT {
 public:
-    xferBenchAsioRT(const std::string &ip, const std::uint16_t port)
-        : endpoint_(asio::ip::address::from_string(ip), asio::ip::port_type(port)),
-          timer_(context_, asio::chrono::seconds(25)),
-          acceptor_(attemptAcceptor()),
-          thread_(&xferBenchAsioRT::main, this) {
-        setSize(2);
-        setRank(int(!bool(acceptor_)));
-    }
+    enum class MsgType : std::uint8_t {
+        HELLO = 'H',
+        WELCOME = 'W',
+        INTEGER = 'i',
+        INTEGER_ARRAY = 'a',
+        STRING = 's',
+        REDUCE = 'r',
+        BARRIER_REQ = 'b',
+        BARRIER_ACK = 'k',
+    };
 
-    ~xferBenchAsioRT() {
-        context_.stop();
-        thread_.join();
-    }
+    enum class ReduceOp : std::uint8_t {
+        SUM = 0,
+        MAX = 1,
+        MIN = 2,
+    };
 
-    int
-    sendInt(int *buffer, int dest_rank) override {
-        assert(1 - getRank() == dest_rank);
-        postSend(asio_msg_type_t::INTEGER, buffer, sizeof(int));
-        return 0;
-    }
+    struct Frame {
+        MsgType type = MsgType::STRING;
+        std::uint8_t flags = 0;
+        std::int32_t src_rank = -1;
+        std::int32_t dst_rank = -1;
+        std::string payload;
+    };
 
-    int
-    recvInt(int *buffer, int src_rank) override {
-        assert(1 - getRank() == src_rank);
-        recvWait(asio_msg_type_t::INTEGER, [&](const std::string &data) {
-            assert(data.size() == sizeof(int));
-            std::memcpy(buffer, data.data(), data.size());
-            return true;
-        });
-        return 0;
-    }
+    // Legacy 2-rank auto-assigned constructor (preserves v1.5.2 signature).
+    xferBenchAsioRT(const std::string &ip, std::uint16_t port);
 
-    int
-    broadcastInt(int *buffer, std::size_t count, int root_rank) override {
-        if (getRank() == root_rank) {
-            postSend(asio_msg_type_t::INTEGER_ARRAY, buffer, count * sizeof(int));
-        } else {
-            recvWait(asio_msg_type_t::INTEGER_ARRAY, [&](const std::string &data) {
-                if (data.size() == (count * sizeof(int))) {
-                    std::memcpy(buffer, data.data(), data.size());
-                    return true;
-                }
-                return false;
-            });
-        }
-        return 0;
-    }
+    // Full N-rank hub/star constructor.
+    // `requested_rank`: -1 for auto-assign (first to bind becomes rank 0 hub;
+    // others connect and receive unique ranks 1..world_size-1), or explicit rank
+    // in [0, world_size).
+    xferBenchAsioRT(const std::string &ip,
+                    std::uint16_t port,
+                    int world_size,
+                    int requested_rank = -1,
+                    double connect_timeout_sec = 30.0,
+                    double recv_timeout_sec = 30.0);
 
-    int
-    sendChar(char *buffer, std::size_t count, int dest_rank) override {
-        assert(1 - getRank() == dest_rank);
-        postSend(asio_msg_type_t::STRING, buffer, count);
-        return 0;
-    }
+    ~xferBenchAsioRT() override;
 
-    int
-    recvChar(char *buffer, std::size_t count, int src_rank) override {
-        assert(1 - getRank() == src_rank);
-        recvWait(asio_msg_type_t::STRING, [&](const std::string &data) {
-            // Replicate std::min from ETCD runtime.
-            std::memcpy(buffer, data.data(), std::min(data.size(), count));
-            return true;
-        });
-        return 0;
-    }
+    xferBenchAsioRT(const xferBenchAsioRT &) = delete;
+    xferBenchAsioRT &
+    operator=(const xferBenchAsioRT &) = delete;
+
+    [[nodiscard]] bool
+    isReady() const noexcept;
+
+    [[nodiscard]] std::string
+    lastError() const;
+
+    // Returns the actual bound TCP port on rank 0 (useful when port == 0 for tests).
+    [[nodiscard]] std::uint16_t
+    boundPort() const noexcept;
 
     int
-    reduceSumDouble(double *local_value, double *global_value, int dest_rank) override {
-        assert(dest_rank < getSize());
-        if (getRank() != dest_rank) {
-            postSend(asio_msg_type_t::REDUCE, local_value, sizeof(double));
-            *global_value = -1.0;
-        } else {
-            recvWait(asio_msg_type_t::REDUCE, [&](const std::string &data) {
-                if (data.size() == sizeof(double)) {
-                    std::memcpy(global_value, data.data(), data.size());
-                    return true;
-                }
-                return false;
-            });
-            *global_value += *local_value;
-        }
-        return 0;
-    }
-
+    sendInt(int *buffer, int dest_rank) override;
     int
-    barrier(const std::string &barrier_id, const bool finishing) override {
-        const std::string barrier_name = barrier_id + "/" + std::to_string(++barrier_);
-        postSend(asio_msg_type_t::BARRIER, barrier_name.data(), barrier_name.size(), finishing);
-        recvWait(asio_msg_type_t::BARRIER,
-                 [&](const std::string &data) { return data == barrier_name; });
-        return 0;
-    }
+    recvInt(int *buffer, int src_rank) override;
+    int
+    broadcastInt(int *buffer, std::size_t count, int root_rank) override;
+    int
+    sendChar(char *buffer, std::size_t count, int dest_rank) override;
+    int
+    recvChar(char *buffer, std::size_t count, int src_rank) override;
+    int
+    reduceSumDouble(double *local_value, double *global_value, int dest_rank) override;
+    int
+    reduceMaxDouble(double *local_value, double *global_value, int dest_rank) override;
+    int
+    reduceMinDouble(double *local_value, double *global_value, int dest_rank) override;
+    int
+    barrier(const std::string &barrier_id, bool finishing = false) override;
+
+    [[nodiscard]] bool
+    areAllPeersAlive() override;
+
+    void
+    cleanupForExit() override;
 
 private:
-    static constexpr std::size_t typeShift_ = 24;
-    static constexpr std::uint32_t sizeMask_ = 0x00ffffff;
+    struct PeerConn;
 
+    static constexpr std::size_t kHeaderSize = 16;
+    static constexpr std::uint32_t kMaxPayloadBytes = 128U * 1024U * 1024U; // 128 MiB
+    static constexpr std::uint8_t kFlagFinishing = 0x01U;
+
+    static std::string
+    encodeFrame(MsgType type,
+                std::uint8_t flags,
+                std::int32_t src_rank,
+                std::int32_t dst_rank,
+                const void *data,
+                std::size_t size);
+
+    static bool
+    decodeHeader(const std::uint8_t hdr[kHeaderSize],
+                 MsgType &type,
+                 std::uint8_t &flags,
+                 std::int32_t &src_rank,
+                 std::int32_t &dst_rank,
+                 std::uint32_t &payload_len) noexcept;
+
+    bool
+    tryStartHub(bool strict_hub);
+    bool
+    connectClient(int requested_rank);
     void
-    main() {
-        try {
-            connectSocket();
-            while (!context_.stopped()) {
-                context_.run();
-            }
-        }
-        catch (...) {
-            const std::unique_lock lock(mutex_);
-            exception_ = std::current_exception();
-            cond_.notify_all();
-        }
-    }
+    ioThreadMain();
 
+    // Hub-side (io_context thread only)
     void
-    connectSocket() {
-        const auto sock = std::make_shared<asio::ip::tcp::socket>(context_);
-
-        auto handler = [this, sock](const asio::error_code &ec) {
-            if (ec.value()) {
-                throw std::runtime_error("ASIO Connection failed: " + ec.message());
-            }
-            socket_ = sock;
-            timer_.cancel();
-            recvHead();
-            if (!outgoing_.empty()) {
-                sendImpl();
-            }
-        };
-
-        auto timeout = [this](const asio::error_code &ec) {
-            if (!socket_) {
-                throw std::runtime_error("ASIO Connection timeout: " + ec.message());
-            }
-        };
-
-        if (acceptor_) {
-            acceptor_->async_accept(*sock, handler);
-        } else {
-            sock->async_connect(endpoint_, handler);
-        }
-        timer_.async_wait(timeout);
-    }
-
-    [[nodiscard]] std::unique_ptr<asio::ip::tcp::acceptor>
-    attemptAcceptor() {
-        auto result = std::make_unique<asio::ip::tcp::acceptor>(context_);
-
-        result->open(endpoint_.protocol());
-        result->set_option(asio::ip::tcp::acceptor::reuse_address(true));
-
-        try {
-            result->bind(endpoint_);
-            result->listen();
-        }
-        catch (...) {
-            std::cout << "ASIO runtime bind/listen error -- using connect() instead" << std::endl;
-            return {};
-        }
-
-        return result;
-    }
-
+    startAccept();
     void
-    postSend(const asio_msg_type_t type,
-             const void *data,
-             const std::size_t size,
-             const bool finishing = false) {
-        if (size > sizeMask_) {
-            throw std::runtime_error("Runtime message size " + std::to_string(size) +
-                                     " exceeds 16MB-1 limit");
-        }
-
-        const std::uint32_t head = size | (std::uint32_t(type) << typeShift_);
-        const std::string buffer =
-            std::string(reinterpret_cast<const char *>(&head), sizeof(head)) +
-            std::string(reinterpret_cast<const char *>(data), size);
-        {
-            const std::unique_lock lock(mutex_);
-
-            if (exception_) {
-                std::rethrow_exception(exception_);
-            }
-            finishing_ = finishing;
-        }
-        asio::post(context_, [this, buffer]() {
-            const bool was_empty = outgoing_.empty();
-            outgoing_.emplace_back(buffer);
-
-            if (socket_ && was_empty) {
-                sendImpl();
-            }
-        });
-    }
-
+    readClientHello(const std::shared_ptr<PeerConn> &conn);
     void
-    sendImpl() {
-        assert(!outgoing_.empty());
-
-        asio::async_write(*socket_,
-                          asio::buffer(outgoing_.front()),
-                          [this](const asio::error_code &ec, const std::size_t done) {
-                              if (ec.value()) {
-                                  throw std::runtime_error("ASIO Write failed: " + ec.message());
-                              }
-                              outgoing_.pop_front();
-
-                              if (!outgoing_.empty()) {
-                                  sendImpl();
-                              }
-                          });
-    }
-
+    sendWelcomeAndActivate(const std::shared_ptr<PeerConn> &conn,
+                           int assigned_rank,
+                           int status_rank);
     void
-    recvHead() {
-        asio::async_read(*socket_,
-                         asio::buffer(&head_, sizeof(head_)),
-                         [this](const asio::error_code &ec, const std::size_t done) {
-                             if (ec.value()) {
-                                 throw std::runtime_error("ASIO Read head failed: " + ec.message());
-                             }
-                             temp_.type = asio_msg_type_t(head_ >> typeShift_);
-                             temp_.data.clear();
-                             temp_.data.resize(head_ & sizeMask_);
-                             recvData();
-                         });
-    }
-
+    startReadLoop(const std::shared_ptr<PeerConn> &conn);
     void
-    recvData() {
-        asio::async_read(*socket_,
-                         asio::buffer(temp_.data.data(), temp_.data.size()),
-                         [this](const asio::error_code &ec, const std::size_t done) {
-                             if (ec.value()) {
-                                 throw std::runtime_error("ASIO Read data failed: " + ec.message());
-                             }
-                             bool finishing = false;
-
-                             // Lock scope
-                             {
-                                 const std::unique_lock lock(mutex_);
-                                 incoming_.emplace_back(temp_);
-                                 cond_.notify_one();
-                                 finishing = finishing_;
-                             }
-                             if (!finishing) {
-                                 recvHead();
-                             }
-                         });
-    }
-
-    template<typename F>
+    enqueueWrite(const std::shared_ptr<PeerConn> &conn,
+                 std::string encoded,
+                 bool is_finishing_ack = false);
     void
-    recvWait(const asio_msg_type_t type, F &&f) {
-        std::unique_lock lock(mutex_);
-        if (exception_) {
-            std::rethrow_exception(exception_);
-        }
+    pumpWrite(const std::shared_ptr<PeerConn> &conn);
+    void
+    handleHubFrame(int from_rank, Frame frame);
+    void
+    forwardToRank(int dst_rank, std::string encoded, bool is_finishing_ack = false);
+    void
+    recordBarrierArrival(const std::string &tag, int rank, bool finishing);
 
-        // We don't care about scanning the whole list every time because
-        // the list is expected to be very small and not checked frequently.
+    // Client-side (io_context thread only)
+    void
+    startClientReadLoop();
+    void
+    enqueueClientWrite(std::string encoded);
+    void
+    pumpClientWrite();
 
-        if (!cond_.wait_for(lock, std::chrono::seconds(15), [&]() {
-                if (exception_) {
-                    return true;
-                }
-                for (auto it = incoming_.begin(); it != incoming_.end(); ++it) {
-                    if ((it->type == type) && f(it->data)) {
-                        incoming_.erase(it);
-                        return true;
-                    }
-                }
-                return false;
-            })) {
-            throw std::runtime_error("ASIO Receive timeout");
-        }
+    // Common signaling helpers
+    void
+    deliverLocal(Frame frame);
+    void
+    failConnection(const std::string &reason);
+    int
+    sendFrame(MsgType type,
+              std::uint8_t flags,
+              std::int32_t dst_rank,
+              const void *data,
+              std::size_t size);
+    int
+    reduceDoubleImpl(ReduceOp op, double *local_value, double *global_value, int dest_rank);
 
-        if (exception_) {
-            std::rethrow_exception(exception_);
-        }
-    }
+    template<typename Pred>
+    int
+    waitForFrame(MsgType type, Pred &&pred, Frame &out_frame);
 
-    const asio::ip::tcp::endpoint endpoint_;
+    const std::string ip_;
+    const std::uint16_t requested_port_;
+    const int world_size_;
+    const int requested_rank_;
+    const double connect_timeout_sec_;
+    const double recv_timeout_sec_;
 
-    std::atomic<unsigned> barrier_{0};
+    bool is_hub_ = false;
+    std::uint16_t bound_port_ = 0;
+    std::atomic<bool> ready_{false};
+    std::atomic<bool> finishing_{false};
+    std::atomic<bool> stopping_{false};
+    std::atomic<std::uint64_t> barrier_seq_{0};
+    std::atomic<std::uint64_t> reduce_seq_{0};
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cond_;
-    std::list<xferBenchAsioIncoming> incoming_;
-    std::exception_ptr exception_;
+    std::deque<Frame> incoming_;
+    bool failed_ = false;
+    std::string error_msg_;
+    std::size_t pending_finishing_acks_ = 0;
 
-    bool finishing_ = false;
-    std::uint32_t head_;
-    xferBenchAsioIncoming temp_;
-    std::list<std::string> outgoing_;
     asio::io_context context_;
-    asio::steady_timer timer_; // For connection establishment
-    const std::unique_ptr<asio::ip::tcp::acceptor> acceptor_; // Can be nullptr
-    std::shared_ptr<asio::ip::tcp::socket> socket_;
+    std::unique_ptr<asio::executor_work_guard<asio::io_context::executor_type>> work_guard_;
+    std::unique_ptr<asio::ip::tcp::acceptor> acceptor_;
+    std::unique_ptr<asio::steady_timer> connect_timer_;
 
-    std::thread thread_;
+    // Hub connection table (accessed only on io_context thread after setup)
+    std::vector<std::shared_ptr<PeerConn>> peers_; // size world_size_, index 0 unused
+    std::vector<bool> rank_assigned_;
+    std::map<int, std::deque<std::string>> pending_forwards_;
+    int connected_clients_ = 0;
+    struct BarrierState {
+        std::set<int> arrived;
+        bool finishing = false;
+    };
+    std::map<std::string, BarrierState> hub_barriers_;
+
+    // Client socket (rank > 0, accessed only on io_context thread after handshake)
+    std::shared_ptr<PeerConn> client_conn_;
+
+    std::thread io_thread_;
 };
 
-#endif
+#endif // NIXL_BENCHMARK_NIXLBENCH_SRC_RUNTIME_ASIO_RUNTIME_H

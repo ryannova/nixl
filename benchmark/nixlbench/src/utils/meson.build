@@ -14,6 +14,12 @@
 # limitations under the License.
 
 utils_sources = [
+  'm2n_metrics.cpp',
+  'm2n_metrics.h',
+  'm2n_planner.cpp',
+  'm2n_planner.h',
+  'm2n_verify.cpp',
+  'm2n_verify.h',
   'neuron.cpp',
   'neuron.h',
   'utils.cpp',

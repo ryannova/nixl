@@ -39,6 +39,19 @@ class xferBenchRT {
         virtual int recvChar(char *buffer, size_t count, int src_rank) = 0;
         virtual int reduceSumDouble(double *local_value, double *global_value, int dest_rank) = 0;
 
+        // Extended multi-rank collective helpers with safe point-to-point defaults
+        // so subclasses only need to implement overrides when a native primitive exists.
+        virtual int
+        reduceMaxDouble(double *local_value, double *global_value, int dest_rank);
+        virtual int
+        reduceMinDouble(double *local_value, double *global_value, int dest_rank);
+        virtual int
+        allreduceMinInt(int *local_value, int *global_value);
+        virtual int
+        allreduceSumDouble(double *local_value, double *global_value);
+        virtual int
+        gatherDoubles(const double *sendbuf, size_t count, double *recvbuf, int root_rank);
+
         // Add a barrier function to synchronize all processes
         virtual int
         barrier(const std::string &barrier_id, const bool finishing = false) = 0;

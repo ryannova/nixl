@@ -14,6 +14,7 @@
 # limitations under the License.
 
 nixl_worker_sources = [
+  'nixl_m2n_runner.cpp',
   'nixl_worker.cpp',
   'nixl_worker.h',
   'nixl_mem_region.cpp',

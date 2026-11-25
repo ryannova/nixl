@@ -18,6 +18,10 @@
 #include "worker.h"
 #include "runtime/asio_runtime.h"
 #include "runtime/etcd/etcd_rt.h"
+#if HAVE_MPI
+#include "runtime/mpi/mpi_rt.h"
+#endif
+#include "utils/m2n_planner.h"
 #include "utils/utils.h"
 
 #include <unistd.h>
@@ -107,13 +111,31 @@ createRT(std::atomic<int> *terminate) {
 #endif
 
     if (xferBenchConfig::runtime_type == XFERBENCH_RT_ASIO) {
-        if (total != 2) {
-            std::cerr << "Invalid total " << total << " for ASIO runtime -- supports only 2"
-                      << std::endl;
+        auto *asio_rt = new xferBenchAsioRT(xferBenchConfig::asio_address,
+                                            xferBenchConfig::asio_port,
+                                            total,
+                                            xferBenchConfig::asio_rank,
+                                            xferBenchConfig::asio_connect_timeout_sec,
+                                            xferBenchConfig::asio_recv_timeout_sec);
+        if (!asio_rt->isReady()) {
+            std::cerr << "Failed to setup ASIO runtime: " << asio_rt->lastError() << std::endl;
+            delete asio_rt;
             exit(EXIT_FAILURE);
         }
-        return new xferBenchAsioRT(xferBenchConfig::asio_address, xferBenchConfig::asio_port);
+        return asio_rt;
     }
+
+#if HAVE_MPI
+    if (xferBenchConfig::runtime_type == XFERBENCH_RT_MPI) {
+        auto *mpi_rt = new xferBenchMpiRT(total);
+        if (mpi_rt->setup() != 0) {
+            std::cerr << "Failed to setup MPI runtime" << std::endl;
+            delete mpi_rt;
+            exit(EXIT_FAILURE);
+        }
+        return mpi_rt;
+    }
+#endif
 
     std::cerr << "Invalid runtime: " << xferBenchConfig::runtime_type << std::endl;
     exit(EXIT_FAILURE);
@@ -153,17 +175,22 @@ xferBenchWorker::xferBenchWorker() {
     // For storage backends without ETCD endpoints always act as initiator
     if (xferBenchConfig::isStorageBackend() && xferBenchConfig::etcd_endpoints.empty() &&
         (xferBenchConfig::runtime_type == XFERBENCH_RT_ETCD)) {
+        is_initiator_role = true;
         name = "initiator";
     } else if (XFERBENCH_MODE_SG == xferBenchConfig::mode) {
         if (rank >= 0 && rank < xferBenchConfig::num_initiator_dev) {
-            name = "initiator";
+            is_initiator_role = true;
+            name = IS_MANY_TO_MANY() ? nixlbench::m2n::agentName(true, rank) : "initiator";
         } else {
-            name = "target";
+            is_initiator_role = false;
+            name = IS_MANY_TO_MANY() ? nixlbench::m2n::agentName(false, rank) : "target";
         }
     } else if (XFERBENCH_MODE_MG == xferBenchConfig::mode) {
         if (0 == rank) {
+            is_initiator_role = true;
             name = "initiator";
         } else {
+            is_initiator_role = false;
             name = "target";
         }
     }
@@ -180,16 +207,33 @@ std::string xferBenchWorker::getName() const {
     return name;
 }
 
+int xferBenchWorker::getRank() const {
+    return rt ? rt->getRank() : 0;
+}
+
+int xferBenchWorker::getSize() const {
+    return rt ? rt->getSize() : 1;
+}
+
 bool xferBenchWorker::isMasterRank() {
     return (0 == rt->getRank());
 }
 
 bool xferBenchWorker::isInitiator() {
-    return ("initiator" == name);
+    return is_initiator_role;
 }
 
 bool xferBenchWorker::isTarget() {
-    return ("target" == name);
+    return !is_initiator_role;
+}
+
+int
+xferBenchWorker::runManyToManySweep(const std::vector<std::vector<xferBenchIOV>> &iov_lists,
+                                    nixlbench::m2n::BenchmarkReport &report) {
+    (void)iov_lists;
+    (void)report;
+    std::cerr << "scheme=manytomany is not supported by this worker type" << std::endl;
+    return -1;
 }
 
 static_assert(std::atomic<int>::is_always_lock_free,

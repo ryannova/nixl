@@ -21,8 +21,12 @@ worker_sources = [
 worker_deps = [
   openmp_dep,
   etcd_dep,
-  tomlplusplus_dep
+  tomlplusplus_dep,
+  asio_dep,
 ]
+if mpi_available
+  worker_deps += [mpi_dep]
+endif
 
 if cuda_available
   worker_deps += [cuda_dep]
