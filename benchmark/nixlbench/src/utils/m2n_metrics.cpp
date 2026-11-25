@@ -544,4 +544,37 @@ printM2nSoakWindow(std::ostream &os, const SoakWindow &w, size_t block_size) {
     os.flush();
 }
 
+void
+computeSoakDriftPct(const std::vector<SoakWindow> &windows,
+                    double &p50_drift_pct,
+                    double &p99_drift_pct) noexcept {
+    p50_drift_pct = 0.0;
+    p99_drift_pct = 0.0;
+    const SoakWindow *first_valid = nullptr;
+    const SoakWindow *last_valid = nullptr;
+    for (const auto &w : windows) {
+        if (w.latency.count > 0U && w.iters > 0U) {
+            if (first_valid == nullptr) {
+                first_valid = &w;
+            }
+            last_valid = &w;
+        }
+    }
+    if (first_valid == nullptr || last_valid == nullptr || first_valid == last_valid) {
+        return;
+    }
+    if (first_valid->latency.p50_us > 0.0) {
+        p50_drift_pct =
+            ((last_valid->latency.p50_us - first_valid->latency.p50_us) /
+             first_valid->latency.p50_us) *
+            100.0;
+    }
+    if (first_valid->latency.p99_us > 0.0) {
+        p99_drift_pct =
+            ((last_valid->latency.p99_us - first_valid->latency.p99_us) /
+             first_valid->latency.p99_us) *
+            100.0;
+    }
+}
+
 } // namespace nixlbench::m2n

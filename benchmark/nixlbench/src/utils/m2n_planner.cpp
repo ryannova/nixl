@@ -70,6 +70,20 @@ agentName(bool is_initiator, int global_rank) {
     return (is_initiator ? "initiator_" : "target_") + std::to_string(global_rank);
 }
 
+std::string
+selectDeviceForRank(const std::vector<std::string> &devices,
+                    bool is_initiator,
+                    int rank,
+                    int num_initiator_dev) {
+    if (devices.empty() || devices[0] == "all") {
+        return "all";
+    }
+    const int n = static_cast<int>(devices.size());
+    const int local_idx = is_initiator ? rank : (rank - num_initiator_dev);
+    const int safe_idx = (local_idx >= 0) ? (local_idx % n) : 0;
+    return devices[static_cast<size_t>(safe_idx)];
+}
+
 ByteInterval
 shardRange(int idx, int count, size_t total_bytes) {
     if (count <= 0) {

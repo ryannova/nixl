@@ -872,6 +872,20 @@ xferBenchConfig::loadParams(void) {
                       << std::endl;
             return -1;
         }
+        if (reregister_mem) {
+            std::cerr << "scheme=manytomany does not support --reregister_mem" << std::endl;
+            return -1;
+        }
+        if (num_threads > 1) {
+            std::cout << "WARNING: scheme=manytomany uses concurrent async posting on 1 host "
+                         "thread per rank; --num_threads="
+                      << num_threads << " only adjusts UCX worker/thread-safety config."
+                      << std::endl;
+        }
+        if (soak_check_every > 0 && !check_consistency) {
+            std::cout << "WARNING: --soak_check_every=" << soak_check_every
+                      << " has no effect without --check_consistency" << std::endl;
+        }
         if (start_block_size == 0 || start_block_size > max_block_size) {
             std::cerr << "Invalid block size range: start_block_size=" << start_block_size
                       << " max_block_size=" << max_block_size << std::endl;
@@ -888,10 +902,18 @@ xferBenchConfig::loadParams(void) {
                       << (num_initiator_dev + num_target_dev) << std::endl;
             return -1;
         }
-        const size_t init_req = nixlbench::m2n::requiredInitiatorBufferBytes(
-            *parsed_pat, num_initiator_dev, num_target_dev, max_block_size, max_batch_size);
-        const size_t tgt_req = nixlbench::m2n::requiredTargetBufferBytes(
-            *parsed_pat, num_initiator_dev, num_target_dev, max_block_size, max_batch_size);
+        size_t init_req = 0;
+        size_t tgt_req = 0;
+        try {
+            init_req = nixlbench::m2n::requiredInitiatorBufferBytes(
+                *parsed_pat, num_initiator_dev, num_target_dev, max_block_size, max_batch_size);
+            tgt_req = nixlbench::m2n::requiredTargetBufferBytes(
+                *parsed_pat, num_initiator_dev, num_target_dev, max_block_size, max_batch_size);
+        } catch (const std::overflow_error &e) {
+            std::cerr << "Invalid buffer size calculation for scheme=manytomany: " << e.what()
+                      << std::endl;
+            return -1;
+        }
         const size_t init_cap =
             (total_buffer_size + static_cast<size_t>(num_initiator_dev) - 1U) /
             static_cast<size_t>(num_initiator_dev);
@@ -1597,7 +1619,8 @@ void
 xferBenchUtils::printStats(bool is_target,
                            size_t block_size,
                            size_t batch_size,
-                           xferBenchStats stats) {
+                           xferBenchStats stats,
+                           double *out_total_bw) {
     size_t total_data_transferred = 0;
     double avg_latency = 0, throughput_gb = 0;
     double totalbw = 0;
@@ -1636,6 +1659,10 @@ xferBenchUtils::printStats(bool is_target,
         rt->reduceSumDouble(&throughput_gb, &totalbw, 0);
     } else {
         totalbw = throughput_gb;
+    }
+
+    if (out_total_bw != nullptr) {
+        *out_total_bw = totalbw;
     }
 
     if (IS_PAIRWISE_AND_SG() && rt->getRank() != 0) {

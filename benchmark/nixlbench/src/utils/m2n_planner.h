@@ -115,6 +115,15 @@ patternName(Pattern pattern) noexcept;
 [[nodiscard]] std::string
 agentName(bool is_initiator, int global_rank);
 
+// Role-local NIC/device selection for explicit --device_list entries.
+// Maps initiators by rank % devices.size() and targets by (rank - num_initiator_dev) % devices.size()
+// so symmetric/asymmetric multi-node runs align each rank to its own host's GPU PCIe root.
+[[nodiscard]] std::string
+selectDeviceForRank(const std::vector<std::string> &devices,
+                    bool is_initiator,
+                    int rank,
+                    int num_initiator_dev);
+
 // Balanced contiguous partition of [0, total_bytes) across `count` shards (`idx in [0, count)`).
 // Handles arbitrary divisible and non-divisible `total_bytes` with max 1-byte imbalance.
 [[nodiscard]] ByteInterval

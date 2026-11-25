@@ -157,22 +157,11 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_UCX)) {
         backend_params["num_threads"] = std::to_string(xferBenchConfig::progress_threads);
 
-        // No need to set device_list if all is specified
-        // fallback to backend preference
+        // No need to set device_list if all is specified; match upstream role-local GPU/NIC pairing
+        // so explicit multi-NIC lists (e.g. 8 NICs on 4:4 packed_2node) stay on the right PCIe root.
         if (!devices.empty() && devices[0] != "all") {
-            const int num_devs = static_cast<int>(devices.size());
-            const int total_ranks =
-                xferBenchConfig::num_initiator_dev + xferBenchConfig::num_target_dev;
-            int idx = 0;
-            if (num_devs == total_ranks && rank >= 0 && rank < num_devs) {
-                idx = rank;
-            } else if (isInitiator()) {
-                idx = (rank >= 0) ? (rank % num_devs) : 0;
-            } else {
-                const int local_tgt = rank - xferBenchConfig::num_initiator_dev;
-                idx = (local_tgt >= 0) ? (local_tgt % num_devs) : 0;
-            }
-            backend_params["device_list"] = devices[static_cast<size_t>(idx)];
+            backend_params["device_list"] = nixlbench::m2n::selectDeviceForRank(
+                devices, isInitiator(), rank, xferBenchConfig::num_initiator_dev);
         }
 
         if (gethostname(hostname, 256)) {
@@ -183,8 +172,9 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         backend_params["num_workers"] = std::to_string(xferBenchConfig::num_threads + 1);
 
         std::cout << "Init nixl worker, dev "
-                  << (("all" == devices[0]) ? "all" : backend_params["device_list"]) << " rank "
-                  << rank << ", type " << name << ", hostname " << hostname << std::endl;
+                  << ((devices.empty() || "all" == devices[0]) ? "all" : backend_params["device_list"])
+                  << " rank " << rank << ", type " << name << ", hostname " << hostname
+                  << std::endl;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_LIBFABRIC)) {
         backend_params["num_threads"] = std::to_string(xferBenchConfig::progress_threads);
 
@@ -198,10 +188,10 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         // upstream: https://github.com/ofiwg/libfabric/pull/11804
         int nc_count = neuronCoreCount();
 
-        const std::string dev_label =
-            (devices.empty() || "all" == devices[0]) ?
-                "all" :
-                devices[static_cast<size_t>(rank >= 0 ? (rank % static_cast<int>(devices.size())) : 0)];
+        const std::string dev_label = (devices.empty() || "all" == devices[0]) ?
+            "all" :
+            nixlbench::m2n::selectDeviceForRank(
+                devices, isInitiator(), rank, xferBenchConfig::num_initiator_dev);
         std::cout << "Init nixl worker, dev " << dev_label << " rank " << rank << ", type "
                   << name << ", hostname " << hostname << ", nc_count " << nc_count
                   << ", post threads " << xferBenchConfig::progress_threads << std::endl;
@@ -611,6 +601,9 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
     prop.location.id = devid;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
 
+    // Ensure CUDA primary context is initialized for Driver API calls on cold ranks.
+    CHECK_CUDA_ERROR(cudaFree(0), "Failed to initialize CUDA primary context");
+
     // Get the allocation granularity
     size_t granularity = 0;
     CHECK_CUDA_DRIVER_ERROR(
@@ -633,11 +626,11 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
     std::cout << "Address: " << std::hex << std::showbase << addr << " Buffer size: " << std::dec
               << buffer_size << " Padded size: " << std::dec << padded_size << std::endl;
 
-    // Set the memory access rights
+    // Set the memory access rights (must use granularity-aligned padded_size for Driver API)
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = devid;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    CHECK_CUDA_DRIVER_ERROR(cuMemSetAccess(addr, buffer_size, &access, 1), "Failed to set access");
+    CHECK_CUDA_DRIVER_ERROR(cuMemSetAccess(addr, padded_size, &access, 1), "Failed to set access");
 
     // Set memory content based on role
     CHECK_CUDA_DRIVER_ERROR(cuMemsetD8(addr, memset_value, buffer_size),
@@ -656,7 +649,7 @@ static void
 cleanupVramCuda(xferBenchIOV &iov) {
     CHECK_CUDA_ERROR(cudaSetDevice(iov.devId), "Failed to set device");
     if (xferBenchConfig::enable_vmm) {
-        CHECK_CUDA_DRIVER_ERROR(cuMemUnmap(iov.addr, iov.len), "Failed to unmap memory");
+        CHECK_CUDA_DRIVER_ERROR(cuMemUnmap(iov.addr, iov.padded_size), "Failed to unmap memory");
         CHECK_CUDA_DRIVER_ERROR(cuMemRelease(iov.handle), "Failed to release memory");
         CHECK_CUDA_DRIVER_ERROR(cuMemAddressFree(iov.addr, iov.padded_size),
                                 "Failed to free reserved address");
@@ -2277,41 +2270,49 @@ xferBenchNixlWorker::poll(size_t block_size) {
     const double timeout_sec = xferBenchConfig::xfer_timeout_sec;
     auto last_notif_progress = std::chrono::steady_clock::now();
     size_t prev_notif_cnt = notifs["initiator"].size();
-    do {
-        status = agent->getNotifs(notifs);
-        const size_t cur_cnt = notifs["initiator"].size();
-        if (cur_cnt != prev_notif_cnt) {
-            prev_notif_cnt = cur_cnt;
-            last_notif_progress = std::chrono::steady_clock::now();
-        } else if (timeout_sec > 0.0) {
-            const double stalled = std::chrono::duration<double>(
-                                       std::chrono::steady_clock::now() - last_notif_progress)
-                                       .count();
-            if (stalled > timeout_sec && skip > static_cast<int>(cur_cnt)) {
-                std::cerr << "nixlbench: target warmup notification timeout after " << stalled
-                          << "s (" << cur_cnt << "/" << skip << ")" << std::endl;
-                terminate.store(1);
-                return;
+    if (skip > 0) {
+        while (!signaled() && static_cast<int>(notifs["initiator"].size()) < skip) {
+            status = agent->getNotifs(notifs);
+            if (status != NIXL_SUCCESS) {
+                break;
             }
+            const size_t cur_cnt = notifs["initiator"].size();
+            if (cur_cnt != prev_notif_cnt) {
+                prev_notif_cnt = cur_cnt;
+                last_notif_progress = std::chrono::steady_clock::now();
+            } else if (timeout_sec > 0.0 && static_cast<int>(cur_cnt) < skip) {
+                const double stalled = std::chrono::duration<double>(
+                                           std::chrono::steady_clock::now() - last_notif_progress)
+                                           .count();
+                if (stalled > timeout_sec) {
+                    std::cerr << "nixlbench: target warmup notification timeout after " << stalled
+                              << "s (" << cur_cnt << "/" << skip << ")" << std::endl;
+                    terminate.store(1);
+                    return;
+                }
+            }
+            checkLiveness();
         }
-        checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS && skip != int(notifs["initiator"].size()));
+    }
     synchronize();
 
     /* Polling for actual iterations*/
     last_notif_progress = std::chrono::steady_clock::now();
     prev_notif_cnt = notifs["initiator"].size();
-    do {
+    while (!signaled() && static_cast<int>(notifs["initiator"].size()) < total_iter) {
         status = agent->getNotifs(notifs);
+        if (status != NIXL_SUCCESS) {
+            break;
+        }
         const size_t cur_cnt = notifs["initiator"].size();
         if (cur_cnt != prev_notif_cnt) {
             prev_notif_cnt = cur_cnt;
             last_notif_progress = std::chrono::steady_clock::now();
-        } else if (timeout_sec > 0.0) {
+        } else if (timeout_sec > 0.0 && static_cast<int>(cur_cnt) < total_iter) {
             const double stalled = std::chrono::duration<double>(
                                        std::chrono::steady_clock::now() - last_notif_progress)
                                        .count();
-            if (stalled > timeout_sec && total_iter > static_cast<int>(cur_cnt)) {
+            if (stalled > timeout_sec) {
                 std::cerr << "nixlbench: target notification timeout after " << stalled << "s ("
                           << cur_cnt << "/" << total_iter << ")" << std::endl;
                 terminate.store(1);
@@ -2319,8 +2320,7 @@ xferBenchNixlWorker::poll(size_t block_size) {
             }
         }
         checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS &&
-             total_iter != int(notifs["initiator"].size()));
+    }
     synchronize();
 }
 

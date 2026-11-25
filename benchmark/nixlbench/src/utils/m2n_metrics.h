@@ -209,6 +209,13 @@ printM2nTableRow(std::ostream &os, const SizeResult &result, bool has_baseline);
 void
 printM2nSoakWindow(std::ostream &os, const SoakWindow &window, size_t block_size);
 
+// Compute percentage drift between first and last soak windows containing actual latency
+// samples (`latency.count > 0`). Ignores empty check-only windows so drift cannot become -100%.
+void
+computeSoakDriftPct(const std::vector<SoakWindow> &windows,
+                    double &p50_drift_pct,
+                    double &p99_drift_pct) noexcept;
+
 } // namespace nixlbench::m2n
 
 #endif // NIXL_BENCHMARK_NIXLBENCH_SRC_UTILS_M2N_METRICS_H

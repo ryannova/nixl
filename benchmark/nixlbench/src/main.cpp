@@ -155,39 +155,55 @@ static int processBatchSizes(xferBenchWorker &worker,
             }
 
             auto stats_val = std::get<xferBenchStats>(result);
-            xferBenchUtils::printStats(false, block_size, batch_size, stats_val);
+            double total_bw_gbps = 0.0;
+            xferBenchUtils::printStats(false, block_size, batch_size, stats_val, &total_bw_gbps);
 
             if (report != nullptr && worker.isMasterRank()) {
                 int total_iter = xferBenchConfig::num_iter;
                 if (block_size > LARGE_BLOCK_SIZE) {
                     total_iter /= xferBenchConfig::large_blk_iter_ftr;
                 }
-                size_t total_bytes = block_size * batch_size * static_cast<size_t>(total_iter);
-                if (IS_PAIRWISE_AND_MG() ||
+                const bool is_multi_sg = IS_PAIRWISE_AND_SG() && worker.getSize() > 2;
+                const bool is_multi_dev_local =
+                    IS_PAIRWISE_AND_MG() ||
                     (IS_PAIRWISE_AND_SG() && xferBenchConfig::num_initiator_dev > 1 &&
-                     worker.getSize() == 1)) {
+                     worker.getSize() == 1);
+                size_t total_bytes = block_size * batch_size * static_cast<size_t>(total_iter);
+                if (is_multi_dev_local) {
                     total_bytes *= static_cast<size_t>(xferBenchConfig::num_initiator_dev);
                 }
                 const double dur_sec = stats_val.total_duration.avg() / 1e6;
-                const double bw_gbps = nixlbench::m2n::computeBandwidthGbps(total_bytes, dur_sec);
+                const double rank_bw_gbps =
+                    nixlbench::m2n::computeBandwidthGbps(total_bytes, dur_sec);
+                const double agg_bw_gbps =
+                    (total_bw_gbps > 0.0 || is_multi_sg) ? total_bw_gbps : rank_bw_gbps;
+                const uint64_t reported_total_bytes = is_multi_sg ?
+                    total_bytes * static_cast<uint64_t>(xferBenchConfig::num_initiator_dev) :
+                    total_bytes;
 
                 nixlbench::m2n::SizeResult sr;
                 sr.block_size_bytes = block_size;
                 sr.batch_size = batch_size;
                 sr.pattern = xferBenchConfig::scheme;
-                sr.logical_bytes_per_iter = block_size * batch_size;
+                sr.logical_bytes_per_iter = (is_multi_sg || is_multi_dev_local) ?
+                    block_size * batch_size *
+                        static_cast<size_t>(xferBenchConfig::num_initiator_dev) :
+                    block_size * batch_size;
                 sr.warmup_iters = xferBenchConfig::warmup_iter;
                 sr.timed_iters = static_cast<uint64_t>(total_iter);
-                sr.total_bytes = total_bytes;
+                sr.total_bytes = reported_total_bytes;
                 sr.makespan_wall_sec = dur_sec;
-                sr.avg_rank_bw_gbps = bw_gbps;
-                sr.min_rank_bw_gbps = bw_gbps;
-                sr.max_rank_bw_gbps = bw_gbps;
-                sr.sum_rank_bw_gbps = bw_gbps;
-                sr.aggregate_goodput_gbps = bw_gbps;
+                sr.avg_rank_bw_gbps =
+                    ((is_multi_sg || is_multi_dev_local) && xferBenchConfig::num_initiator_dev > 0) ?
+                    (agg_bw_gbps / static_cast<double>(xferBenchConfig::num_initiator_dev)) :
+                    rank_bw_gbps;
+                sr.min_rank_bw_gbps = rank_bw_gbps;
+                sr.max_rank_bw_gbps = rank_bw_gbps;
+                sr.sum_rank_bw_gbps = agg_bw_gbps;
+                sr.aggregate_goodput_gbps = agg_bw_gbps;
                 sr.baseline_bw_gbps = xferBenchConfig::baseline_bw_gbps;
                 if (xferBenchConfig::baseline_bw_gbps > 0.0) {
-                    sr.baseline_ratio = bw_gbps / xferBenchConfig::baseline_bw_gbps;
+                    sr.baseline_ratio = agg_bw_gbps / xferBenchConfig::baseline_bw_gbps;
                 }
                 sr.prepare_latency =
                     nixlbench::m2n::summarizeLatency(stats_val.prepare_duration.values());

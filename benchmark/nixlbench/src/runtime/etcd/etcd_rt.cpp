@@ -314,12 +314,22 @@ int xferBenchEtcdRT::sendChar(char* buffer, size_t count, int dest_rank) {
 
         // Store raw character data directly
         std::string data_str(buffer, buffer + count);
-        client->put(data_key, data_str);
+        auto data_resp = client->put(data_key, data_str);
+        if (!data_resp.is_ok()) {
+            std::cerr << "Error writing char data to etcd (count=" << count
+                      << "): " << data_resp.error_message() << std::endl;
+            return -1;
+        }
 
         // Store metadata
         std::string meta =
             std::to_string(my_rank) + ":" + std::to_string(dest_rank) + ":" + std::to_string(count);
-        client->put(msg_key, meta);
+        auto meta_resp = client->put(msg_key, meta);
+        if (!meta_resp.is_ok()) {
+            std::cerr << "Error writing char metadata to etcd: " << meta_resp.error_message()
+                      << std::endl;
+            return -1;
+        }
 
         const auto deadline = std::chrono::steady_clock::now() + kEtcdWaitTimeout;
         auto delay = kEtcdInitialPollDelay;

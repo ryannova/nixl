@@ -1033,9 +1033,14 @@ xferBenchAsioRT::sendFrame(const MsgType type,
 
 template<typename Pred>
 int
-xferBenchAsioRT::waitForFrame(const MsgType type, Pred &&pred, Frame &out_frame) {
+xferBenchAsioRT::waitForFrame(const MsgType type,
+                              Pred &&pred,
+                              Frame &out_frame,
+                              const double timeout_override_sec) {
+    const double eff_timeout_sec =
+        timeout_override_sec > 0.0 ? timeout_override_sec : recv_timeout_sec_;
     const auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::duration<double>(recv_timeout_sec_));
+        std::chrono::duration<double>(eff_timeout_sec));
     std::unique_lock<std::mutex> lock(mutex_);
     bool got_frame = false;
     auto try_pop = [&]() -> bool {
@@ -1062,7 +1067,7 @@ xferBenchAsioRT::waitForFrame(const MsgType type, Pred &&pred, Frame &out_frame)
     if (!cond_.wait_until(lock, deadline, [&]() {
             return try_pop() || failed_ || stopping_.load();
         })) {
-        std::cerr << "ASIO receive timeout after " << recv_timeout_sec_ << "s (rank " << getRank()
+        std::cerr << "ASIO receive timeout after " << eff_timeout_sec << "s (rank " << getRank()
                   << ")" << std::endl;
         return -1;
     }
@@ -1175,9 +1180,13 @@ xferBenchAsioRT::recvChar(char *buffer, const std::size_t count, const int src_r
     if (rc != 0) {
         return -1;
     }
-    const std::size_t copy_sz = std::min(f.payload.size(), count);
-    if (copy_sz > 0) {
-        std::memcpy(buffer, f.payload.data(), copy_sz);
+    if (f.payload.size() != count) {
+        std::cerr << "ASIO recvChar size mismatch from rank " << src_rank << ": expected "
+                  << count << " bytes, got " << f.payload.size() << " bytes" << std::endl;
+        return -1;
+    }
+    if (count > 0) {
+        std::memcpy(buffer, f.payload.data(), count);
     }
     return 0;
 }
@@ -1276,12 +1285,16 @@ xferBenchAsioRT::barrier(const std::string &barrier_id, const bool finishing) {
         return -1;
     }
 
+    const double barrier_timeout_sec = (barrier_id == "start_barrier") ?
+        std::max(connect_timeout_sec_, recv_timeout_sec_) :
+        recv_timeout_sec_;
     Frame ack;
     ack.src_rank = -1;
     const int rc = waitForFrame(
         MsgType::BARRIER_ACK,
         [&tag](const Frame &cand) { return cand.payload == tag; },
-        ack);
+        ack,
+        barrier_timeout_sec);
     if (rc != 0) {
         return -1;
     }

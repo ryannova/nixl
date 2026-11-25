@@ -437,7 +437,11 @@ public:
     static void
     printStatsHeader();
     static void
-    printStats(bool is_target, size_t block_size, size_t batch_size, xferBenchStats stats);
+    printStats(bool is_target,
+               size_t block_size,
+               size_t batch_size,
+               xferBenchStats stats,
+               double *out_total_bw = nullptr);
 };
 
 #endif

@@ -380,17 +380,25 @@ summary(
 
 # Resolve optional git branch/commit stamp for JSON report provenance (never fails without .git)
 git_prog = find_program('git', required: false)
-nixlbench_git_branch = 'feat/nixlbench-m2n-20261125'
-nixlbench_git_commit = 'unknown'
-if git_prog.found()
+nixlbench_git_branch = get_option('git_branch').strip()
+nixlbench_git_commit = get_option('git_commit').strip()
+if nixlbench_git_commit == '' and git_prog.found()
     git_rev = run_command(git_prog, '-C', meson.project_source_root(), 'rev-parse', '--short=12', 'HEAD', check: false)
     if git_rev.returncode() == 0
         nixlbench_git_commit = git_rev.stdout().strip()
     endif
+endif
+if nixlbench_git_branch == '' and git_prog.found()
     git_br = run_command(git_prog, '-C', meson.project_source_root(), 'rev-parse', '--abbrev-ref', 'HEAD', check: false)
     if git_br.returncode() == 0 and git_br.stdout().strip() != 'HEAD'
         nixlbench_git_branch = git_br.stdout().strip()
     endif
+endif
+if nixlbench_git_branch == ''
+    nixlbench_git_branch = 'feat/nixlbench-m2n-20261125'
+endif
+if nixlbench_git_commit == ''
+    nixlbench_git_commit = 'unknown'
 endif
 
 # Subprojects

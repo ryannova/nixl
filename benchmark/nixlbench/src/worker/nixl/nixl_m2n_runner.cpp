@@ -489,24 +489,38 @@ drainTargetNotifications(nixlAgent *agent,
     return XferRunStatus::Ok;
 }
 
-void
+// Chunk large latency-vector gathers at 512 KiB (65,536 doubles) per sendChar/recvChar call
+// so ETCD runtime stays safely below default etcd --max-request-bytes (1.5 MiB).
+constexpr size_t kDoubleVecChunkElems = 65536U;
+
+[[nodiscard]] bool
 sendDoubleVector(xferBenchRT *rt, const std::vector<double> &vec, int dst_rank) {
-    if (vec.empty()) {
-        return;
+    size_t offset = 0;
+    while (offset < vec.size()) {
+        const size_t n = std::min(kDoubleVecChunkElems, vec.size() - offset);
+        if (rt->sendChar(const_cast<char *>(reinterpret_cast<const char *>(vec.data() + offset)),
+                         n * sizeof(double),
+                         dst_rank) != 0) {
+            return false;
+        }
+        offset += n;
     }
-    rt->sendChar(const_cast<char *>(reinterpret_cast<const char *>(vec.data())),
-                 vec.size() * sizeof(double),
-                 dst_rank);
+    return true;
 }
 
-bool
+[[nodiscard]] bool
 recvDoubleVector(xferBenchRT *rt, std::vector<double> &vec, size_t count, int src_rank) {
     vec.resize(count);
-    if (count == 0) {
-        return true;
+    size_t offset = 0;
+    while (offset < count) {
+        const size_t n = std::min(kDoubleVecChunkElems, count - offset);
+        if (rt->recvChar(
+                reinterpret_cast<char *>(vec.data() + offset), n * sizeof(double), src_rank) != 0) {
+            return false;
+        }
+        offset += n;
     }
-    return rt->recvChar(
-               reinterpret_cast<char *>(vec.data()), count * sizeof(double), src_rank) == 0;
+    return true;
 }
 
 void
@@ -749,6 +763,13 @@ xferBenchNixlWorker::runManyToManySweep(const std::vector<std::vector<xferBenchI
                                       uint64_t &err_cnt,
                                       uint64_t &to_cnt,
                                       uint64_t &hang_cnt) -> bool {
+                // Barrier before touching source/destination buffers so all ranks have completed
+                // any preceding transfer across backend-agnostic transports.
+                if (rt->barrier("m2n_vfy_pre") != 0) {
+                    ++err_cnt;
+                    return false;
+                }
+
                 // 1. Source fills salted bytes; destination poisons with distinct sentinel.
                 bool mem_ok = true;
                 if (!is_read) {
@@ -1255,10 +1276,12 @@ xferBenchNixlWorker::runManyToManySweep(const std::vector<std::vector<xferBenchI
                         return -1;
                     }
                     if (is_init) {
-                        sendDoubleVector(rt, local_iter_lat_us, 0);
-                        sendDoubleVector(rt, local_prep_us, 0);
-                        sendDoubleVector(rt, local_post_us, 0);
-                        sendDoubleVector(rt, local_xfer_us, 0);
+                        if (!sendDoubleVector(rt, local_iter_lat_us, 0) ||
+                            !sendDoubleVector(rt, local_prep_us, 0) ||
+                            !sendDoubleVector(rt, local_post_us, 0) ||
+                            !sendDoubleVector(rt, local_xfer_us, 0)) {
+                            return -1;
+                        }
                     }
                 }
 
@@ -1344,7 +1367,27 @@ xferBenchNixlWorker::runManyToManySweep(const std::vector<std::vector<xferBenchI
 
                 auto flushWindow = [&](double now_elapsed_sec, double wall_span_sec) {
                     const uint64_t iters_done = total_soak_iters - win_start_iter;
-                    if (iters_done == 0U && win_checks_run == 0U) {
+                    if (iters_done == 0U && win_checks_run == 0U && win_errors == 0U &&
+                        win_timeouts == 0U && win_hangs == 0U) {
+                        return;
+                    }
+                    // Fold trailing check-only activity (0 iterations) into the previous window
+                    // so we never emit a bogus 0-iter/0-latency window that skews drift to -100%.
+                    if (iters_done == 0U && !sz_res.soak_windows.empty()) {
+                        auto &prev = sz_res.soak_windows.back();
+                        prev.checks_run += win_checks_run;
+                        prev.checks_failed += win_checks_failed;
+                        prev.errors += win_errors;
+                        prev.timeouts += win_timeouts;
+                        prev.hangs += win_hangs;
+                        win_xfer_sec = 0.0;
+                        win_lats.clear();
+                        win_checks_run = 0;
+                        win_checks_failed = 0;
+                        win_errors = 0;
+                        win_timeouts = 0;
+                        win_hangs = 0;
+                        win_wall_t0 = Clock::now();
                         return;
                     }
                     SoakWindow w;
@@ -1517,7 +1560,9 @@ xferBenchNixlWorker::runManyToManySweep(const std::vector<std::vector<xferBenchI
                             0) {
                             return -1;
                         }
-                        sendDoubleVector(rt, ep_lats, 0);
+                        if (!sendDoubleVector(rt, ep_lats, 0)) {
+                            return -1;
+                        }
                     }
 
                     if (ep_verify && do_check) {
@@ -1653,18 +1698,9 @@ xferBenchNixlWorker::runManyToManySweep(const std::vector<std::vector<xferBenchI
                     sz_res.soak_iters = total_soak_iters;
                     sz_res.soak_elapsed_sec = elapsed;
 
-                    if (sz_res.soak_windows.size() >= 2U) {
-                        const auto &first_w = sz_res.soak_windows.front().latency;
-                        const auto &last_w = sz_res.soak_windows.back().latency;
-                        if (first_w.p50_us > 0.0) {
-                            sz_res.soak_p50_drift_pct =
-                                ((last_w.p50_us - first_w.p50_us) / first_w.p50_us) * 100.0;
-                        }
-                        if (first_w.p99_us > 0.0) {
-                            sz_res.soak_p99_drift_pct =
-                                ((last_w.p99_us - first_w.p99_us) / first_w.p99_us) * 100.0;
-                        }
-                    }
+                    nixlbench::m2n::computeSoakDriftPct(sz_res.soak_windows,
+                                                        sz_res.soak_p50_drift_pct,
+                                                        sz_res.soak_p99_drift_pct);
                 }
             }
 

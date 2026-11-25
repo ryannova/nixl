@@ -745,4 +745,109 @@ TEST(AsioHubRuntimeTest, LegacyTwoRankConstructorWorks) {
     t1.join();
 }
 
+TEST(M2nPlannerTest, SelectDeviceForRankRoleLocal) {
+    // Regression test for B3: explicit --device_list with 8 NICs on 4:4 packed_2node
+    // must map target ranks 4..7 to role-local indices 0..3 (NOT 4..7!).
+    const std::vector<std::string> eight_nics = {
+        "mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3", "mlx5_4", "mlx5_5", "mlx5_6", "mlx5_7"};
+    for (int r = 0; r < 4; ++r) {
+        EXPECT_EQ(selectDeviceForRank(eight_nics, /*is_initiator=*/true, r, 4),
+                  "mlx5_" + std::to_string(r));
+    }
+    for (int r = 4; r < 8; ++r) {
+        EXPECT_EQ(selectDeviceForRank(eight_nics, /*is_initiator=*/false, r, 4),
+                  "mlx5_" + std::to_string(r - 4));
+    }
+
+    // 2:2 on 4 NICs (e.g. a4x-baker 4 NICs passed explicitly)
+    const std::vector<std::string> four_nics = {"mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3"};
+    EXPECT_EQ(selectDeviceForRank(four_nics, true, 0, 2), "mlx5_0");
+    EXPECT_EQ(selectDeviceForRank(four_nics, true, 1, 2), "mlx5_1");
+    EXPECT_EQ(selectDeviceForRank(four_nics, false, 2, 2), "mlx5_0");
+    EXPECT_EQ(selectDeviceForRank(four_nics, false, 3, 2), "mlx5_1");
+
+    // 2:3 non-divisible on 2 NICs wraps cleanly per role
+    const std::vector<std::string> two_nics = {"mlx5_0", "mlx5_1"};
+    EXPECT_EQ(selectDeviceForRank(two_nics, true, 0, 2), "mlx5_0");
+    EXPECT_EQ(selectDeviceForRank(two_nics, true, 1, 2), "mlx5_1");
+    EXPECT_EQ(selectDeviceForRank(two_nics, false, 2, 2), "mlx5_0");
+    EXPECT_EQ(selectDeviceForRank(two_nics, false, 3, 2), "mlx5_1");
+    EXPECT_EQ(selectDeviceForRank(two_nics, false, 4, 2), "mlx5_0");
+
+    // Single NIC, "all", and empty edge cases
+    EXPECT_EQ(selectDeviceForRank({"mlx5_9"}, false, 7, 3), "mlx5_9");
+    EXPECT_EQ(selectDeviceForRank({"all"}, true, 0, 1), "all");
+    EXPECT_EQ(selectDeviceForRank({}, false, 2, 1), "all");
+    EXPECT_EQ(selectDeviceForRank(four_nics, false, 0, 2), "mlx5_0");
+}
+
+TEST(M2nMetricsTest, ComputeSoakDriftPctSkipsZeroIterWindows) {
+    // Regression test for B2: trailing/leading 0-iter check-only soak windows must NOT
+    // distort p50/p99 drift to -100%.
+    double p50_d = 999.0;
+    double p99_d = 999.0;
+
+    // Empty windows -> 0.0%
+    computeSoakDriftPct({}, p50_d, p99_d);
+    EXPECT_DOUBLE_EQ(p50_d, 0.0);
+    EXPECT_DOUBLE_EQ(p99_d, 0.0);
+
+    // Single valid window + trailing 0-iter check-only window -> 0.0% (NOT -100%!)
+    SoakWindow w0;
+    w0.window_index = 0;
+    w0.iters = 1331;
+    w0.checks_run = 1;
+    w0.latency = summarizeLatency({10.0, 20.0, 30.0, 40.0, 50.0});
+
+    SoakWindow w_zero;
+    w_zero.window_index = 1;
+    w_zero.iters = 0;
+    w_zero.checks_run = 1;
+    // latency.count == 0, p50_us == 0, p99_us == 0
+
+    computeSoakDriftPct({w0, w_zero}, p50_d, p99_d);
+    EXPECT_DOUBLE_EQ(p50_d, 0.0);
+    EXPECT_DOUBLE_EQ(p99_d, 0.0);
+
+    // Leading 0-iter + 2 valid windows + trailing 0-iter -> exact drift between valid first & last
+    SoakWindow w1;
+    w1.window_index = 2;
+    w1.iters = 500;
+    w1.latency.count = 100;
+    w1.latency.p50_us = 20.0;
+    w1.latency.p99_us = 100.0;
+
+    SoakWindow w2;
+    w2.window_index = 3;
+    w2.iters = 500;
+    w2.latency.count = 100;
+    w2.latency.p50_us = 25.0; // +25%
+    w2.latency.p99_us = 90.0; // -10%
+
+    computeSoakDriftPct({w_zero, w1, w2, w_zero}, p50_d, p99_d);
+    EXPECT_NEAR(p50_d, 25.0, 1e-9);
+    EXPECT_NEAR(p99_d, -10.0, 1e-9);
+}
+
+TEST(AsioHubRuntimeTest, RecvCharSizeMismatchReturnsError) {
+    auto hub = std::make_unique<xferBenchAsioRT>("127.0.0.1", 0, 2, 0, 5.0, 5.0);
+    ASSERT_TRUE(hub->isReady());
+    const uint16_t port = hub->boundPort();
+    auto client = std::make_unique<xferBenchAsioRT>("127.0.0.1", port, 2, 1, 5.0, 5.0);
+    ASSERT_TRUE(client->isReady());
+
+    std::string payload = "hello_10b!";
+    ASSERT_EQ(client->sendChar(payload.data(), payload.size(), 0), 0);
+
+    // Ask for the wrong byte count (4 instead of 10): must return non-zero error, not truncate.
+    char small_buf[4] = {};
+    EXPECT_NE(hub->recvChar(small_buf, sizeof(small_buf), 1), 0);
+
+    // Also test receiving larger expected count than sent (16 instead of 5).
+    std::string short_msg = "short";
+    ASSERT_EQ(client->sendChar(short_msg.data(), short_msg.size(), 0), 0);
+    char big_buf[16] = {};
+    EXPECT_NE(hub->recvChar(big_buf, sizeof(big_buf), 1), 0);
+}
+
 } // namespace

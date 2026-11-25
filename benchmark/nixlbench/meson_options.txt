@@ -32,3 +32,7 @@ option('build_tests', type: 'boolean', value: true, description: 'Build NIXLBenc
 option('enable_mpi', type: 'feature', value: 'auto', description: 'Optional MPI runtime support')
 
 option('mpi_path', type: 'string', value: '', description: 'Optional MPI install prefix')
+
+option('git_branch', type: 'string', value: '', description: 'Optional branch stamp')
+
+option('git_commit', type: 'string', value: '', description: 'Optional commit stamp')

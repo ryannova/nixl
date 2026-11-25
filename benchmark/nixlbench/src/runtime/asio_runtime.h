@@ -200,7 +200,7 @@ private:
 
     template<typename Pred>
     int
-    waitForFrame(MsgType type, Pred &&pred, Frame &out_frame);
+    waitForFrame(MsgType type, Pred &&pred, Frame &out_frame, double timeout_override_sec = -1.0);
 
     const std::string ip_;
     const std::uint16_t requested_port_;
