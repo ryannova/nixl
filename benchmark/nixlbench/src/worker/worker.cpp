@@ -102,6 +102,9 @@ createRT(std::atomic<int> *terminate) {
             delete etcd_rt;
             exit (EXIT_FAILURE);
         }
+        if (IS_MANYTOMANY() && XFERBENCH_MODE_SG == xferBenchConfig::mode) {
+            etcd_rt->setReduceExpected(xferBenchConfig::num_initiator_dev - 1);
+        }
         return etcd_rt;
     }
 #endif

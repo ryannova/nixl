@@ -56,6 +56,8 @@ private:
     int my_rank; // Rank information
     int global_size;
     uint64_t barrier_gen;
+    uint64_t reduce_gen = 0;
+    int reduce_expected = -1;
     std::atomic<int> *terminate;
 
     bool error() const { return terminate != nullptr && *terminate; };
@@ -97,6 +99,7 @@ public:
     int recvChar(char *buffer, size_t count, int src_rank) override;
 
     int reduceSumDouble(double *local_value, double *global_value, int dest_rank) override;
+    void setReduceExpected(int expected) { reduce_expected = expected; }
 
     // Barrier synchronization
     int

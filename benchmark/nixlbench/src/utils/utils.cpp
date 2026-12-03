@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <sys/time.h>
@@ -67,7 +68,12 @@ NB_ARG_STRING(target_seg_type,
               XFERBENCH_SEG_TYPE_DRAM,
               "Type of memory segment for target [DRAM, VRAM]. Note: Storage backends determine "
               "remote type automatically.");
-NB_ARG_STRING(scheme, XFERBENCH_SCHEME_PAIRWISE, "Scheme: pairwise, manytoone, onetomany, tp");
+NB_ARG_STRING(scheme,
+              XFERBENCH_SCHEME_PAIRWISE,
+              "Scheme: pairwise, manytoone, onetomany, tp, manytomany");
+NB_ARG_STRING(m2n_pattern,
+              XFERBENCH_M2N_PATTERN_RESHARD,
+              "Many-to-many transfer pattern: reshard, all_to_all");
 NB_ARG_STRING(mode, XFERBENCH_MODE_SG, "MODE: SG (Single GPU per proc), MG (Multi GPU per proc)");
 NB_ARG_STRING(op_type, XFERBENCH_OP_WRITE, "Op type: READ, WRITE");
 NB_ARG_BOOL(check_consistency, false, "Enable Consistency Check");
@@ -261,6 +267,7 @@ std::string xferBenchConfig::backend = "";
 std::string xferBenchConfig::initiator_seg_type = "";
 std::string xferBenchConfig::target_seg_type = "";
 std::string xferBenchConfig::scheme = "";
+std::string xferBenchConfig::m2n_pattern = XFERBENCH_M2N_PATTERN_RESHARD;
 std::string xferBenchConfig::mode = "";
 std::string xferBenchConfig::op_type = "";
 bool xferBenchConfig::check_consistency = false;
@@ -546,6 +553,7 @@ xferBenchConfig::loadParams(void) {
     initiator_seg_type = NB_ARG(initiator_seg_type);
     target_seg_type = NB_ARG(target_seg_type);
     scheme = NB_ARG(scheme);
+    m2n_pattern = NB_ARG(m2n_pattern);
     mode = NB_ARG(mode);
     op_type = NB_ARG(op_type);
     if (op_type != XFERBENCH_OP_READ && op_type != XFERBENCH_OP_WRITE) {
@@ -718,27 +726,89 @@ xferBenchConfig::loadParams(void) {
         }
     }
 
-    if ((max_block_size * max_batch_size) > (total_buffer_size / num_initiator_dev)) {
-        std::cerr
-            << "Incorrect buffer size configuration for Initiator"
-            << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
-            << std::endl;
-        return -1;
-    }
-    if ((max_block_size * max_batch_size) > (total_buffer_size / num_target_dev)) {
-        std::cerr
-            << "Incorrect buffer size configuration for Target"
-            << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
-            << std::endl;
-        return -1;
-    }
-    if ((max_block_size * max_batch_size) > (total_buffer_size / num_threads)) {
-        std::cerr << "Incorrect buffer size configuration "
-                  << "(max_block_size * max_batch_size) "
-                  << "(" << (max_block_size * max_batch_size) << ")"
-                  << " is > (total_buffer_size / num_threads) ("
-                  << (total_buffer_size / num_threads) << ")" << std::endl;
-        return -1;
+    auto checkedMul = [](size_t a, size_t b, size_t &out) {
+        if (a > 0 && b > std::numeric_limits<size_t>::max() / a) {
+            return false;
+        }
+        out = a * b;
+        return true;
+    };
+
+    if (IS_MANYTOMANY()) {
+        if (mode != XFERBENCH_MODE_SG) {
+            std::cerr << "scheme=manytomany supports --mode=SG only" << std::endl;
+            return -1;
+        }
+        if (m2n_pattern != XFERBENCH_M2N_PATTERN_RESHARD &&
+            m2n_pattern != XFERBENCH_M2N_PATTERN_ALL_TO_ALL) {
+            std::cerr << "Invalid --m2n_pattern: " << m2n_pattern
+                      << " (expected reshard or all_to_all)" << std::endl;
+            return -1;
+        }
+        if (reregister_mem || use_device_api || isStorageBackend()) {
+            std::cerr << "scheme=manytomany does not support --reregister_mem, --use_device_api, "
+                         "or storage backends"
+                      << std::endl;
+            return -1;
+        }
+        if (num_initiator_dev < 1 || num_target_dev < 1 || num_threads < 1 ||
+            start_block_size == 0 || start_block_size > max_block_size || start_batch_size == 0 ||
+            start_batch_size > max_batch_size) {
+            std::cerr << "Invalid device/thread/block/batch configuration for scheme=manytomany"
+                      << std::endl;
+            return -1;
+        }
+        size_t max_bytes = 0, init_req = 0, tgt_req = 0, init_denom = 0, tgt_denom = 0;
+        const size_t m_sz = static_cast<size_t>(num_initiator_dev);
+        const size_t n_sz = static_cast<size_t>(num_target_dev);
+        const size_t t_sz = static_cast<size_t>(num_threads);
+        if (!checkedMul(max_block_size, max_batch_size, max_bytes) ||
+            !checkedMul(m_sz, t_sz, init_denom) || !checkedMul(n_sz, t_sz, tgt_denom)) {
+            std::cerr << "Buffer size calculation overflow for scheme=manytomany" << std::endl;
+            return -1;
+        }
+        if (m2n_pattern == XFERBENCH_M2N_PATTERN_RESHARD) {
+            init_req = (max_bytes / m_sz) + (max_bytes % m_sz != 0 ? 1U : 0U);
+            tgt_req = (max_bytes / n_sz) + (max_bytes % n_sz != 0 ? 1U : 0U);
+        } else if (!checkedMul(max_bytes, n_sz, init_req) ||
+                   !checkedMul(max_bytes, m_sz, tgt_req)) {
+            std::cerr << "Buffer size calculation overflow for all_to_all" << std::endl;
+            return -1;
+        }
+        const size_t init_cap =
+            (total_buffer_size / init_denom) + (total_buffer_size % init_denom != 0 ? 1U : 0U);
+        const size_t tgt_cap =
+            (total_buffer_size / tgt_denom) + (total_buffer_size % tgt_denom != 0 ? 1U : 0U);
+        if (init_req > init_cap || tgt_req > tgt_cap) {
+            std::cerr << "total_buffer_size (" << total_buffer_size
+                      << ") too small for manytomany (init slab req=" << init_req
+                      << " cap=" << init_cap << ", tgt slab req=" << tgt_req << " cap=" << tgt_cap
+                      << ")" << std::endl;
+            return -1;
+        }
+    } else {
+        if ((max_block_size * max_batch_size) > (total_buffer_size / num_initiator_dev)) {
+            std::cerr
+                << "Incorrect buffer size configuration for Initiator"
+                << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
+                << std::endl;
+            return -1;
+        }
+        if ((max_block_size * max_batch_size) > (total_buffer_size / num_target_dev)) {
+            std::cerr
+                << "Incorrect buffer size configuration for Target"
+                << "(max_block_size * max_batch_size) is > (total_buffer_size / num_initiator_dev)"
+                << std::endl;
+            return -1;
+        }
+        if ((max_block_size * max_batch_size) > (total_buffer_size / num_threads)) {
+            std::cerr << "Incorrect buffer size configuration "
+                      << "(max_block_size * max_batch_size) "
+                      << "(" << (max_block_size * max_batch_size) << ")"
+                      << " is > (total_buffer_size / num_threads) ("
+                      << (total_buffer_size / num_threads) << ")" << std::endl;
+            return -1;
+        }
     }
 
     if (large_blk_iter_ftr <= 0) {
@@ -757,21 +827,25 @@ xferBenchConfig::loadParams(void) {
         std::cout << "WARNING: Adjusting warmup_iter to " << warmup_iter
                   << " to allow equal distribution to " << num_threads << " threads" << std::endl;
     }
-    partition = (num_initiator_dev * num_threads);
-    if (total_buffer_size % partition) {
-        std::cerr << "Total_buffer_size must be divisible by the product of num_threads and "
-                     "num_initiator_dev"
-                  << ", next such value is "
-                  << total_buffer_size + partition - (total_buffer_size % partition) << std::endl;
-        return -1;
-    }
-    partition = (num_target_dev * num_threads);
-    if (total_buffer_size % partition) {
-        std::cerr << "Total_buffer_size must be divisible by the product of num_threads and "
-                     "num_target_dev"
-                  << ", next such value is "
-                  << total_buffer_size + partition - (total_buffer_size % partition) << std::endl;
-        return -1;
+    if (!IS_MANYTOMANY()) {
+        partition = (num_initiator_dev * num_threads);
+        if (total_buffer_size % partition) {
+            std::cerr << "Total_buffer_size must be divisible by the product of num_threads and "
+                         "num_initiator_dev"
+                      << ", next such value is "
+                      << total_buffer_size + partition - (total_buffer_size % partition)
+                      << std::endl;
+            return -1;
+        }
+        partition = (num_target_dev * num_threads);
+        if (total_buffer_size % partition) {
+            std::cerr << "Total_buffer_size must be divisible by the product of num_threads and "
+                         "num_target_dev"
+                      << ", next such value is "
+                      << total_buffer_size + partition - (total_buffer_size % partition)
+                      << std::endl;
+            return -1;
+        }
     }
 
     return 0;
@@ -903,7 +977,10 @@ xferBenchConfig::printConfig() {
     }
     printOption("Initiator seg type (--initiator_seg_type=[DRAM,VRAM])", initiator_seg_type);
     printOption("Target seg type (--target_seg_type=[DRAM,VRAM])", target_seg_type);
-    printOption("Scheme (--scheme=[pairwise,manytoone,onetomany,tp])", scheme);
+    printOption("Scheme (--scheme=[pairwise,manytoone,onetomany,tp,manytomany])", scheme);
+    if (IS_MANYTOMANY()) {
+        printOption("M2N pattern (--m2n_pattern=[reshard,all_to_all])", m2n_pattern);
+    }
     printOption("Mode (--mode=[SG,MG])", mode);
     printOption("Op type (--op_type=[READ,WRITE])", op_type);
     printOption("Check consistency (--check_consistency=[0,1])", std::to_string(check_consistency));
@@ -935,17 +1012,21 @@ xferBenchConfig::parseDeviceList() {
     std::stringstream ss(xferBenchConfig::device_list);
 
     // TODO: Add support for other schemes
-    if (xferBenchConfig::scheme == XFERBENCH_SCHEME_PAIRWISE &&
+    if ((xferBenchConfig::scheme == XFERBENCH_SCHEME_PAIRWISE || IS_MANYTOMANY()) &&
         xferBenchConfig::device_list != "all") {
         while (std::getline(ss, dev, ',')) {
-            devices.push_back(dev);
+            if (!dev.empty()) {
+                devices.push_back(dev);
+            }
         }
 
-        if ((int)devices.size() != xferBenchConfig::num_initiator_dev ||
-            (int)devices.size() != xferBenchConfig::num_target_dev) {
+        if (devices.empty() ||
+            (xferBenchConfig::scheme == XFERBENCH_SCHEME_PAIRWISE &&
+             ((int)devices.size() != xferBenchConfig::num_initiator_dev ||
+              (int)devices.size() != xferBenchConfig::num_target_dev))) {
             std::cerr << "Incorrect device list " << xferBenchConfig::device_list
-                      << " provided for pairwise scheme " << devices.size() << "# devices"
-                      << std::endl;
+                      << " provided for " << xferBenchConfig::scheme << " scheme " << devices.size()
+                      << "# devices" << std::endl;
             return {};
         }
     } else {
@@ -953,6 +1034,19 @@ xferBenchConfig::parseDeviceList() {
     }
 
     return devices;
+}
+
+std::string
+xferBenchConfig::selectDeviceForRank(const std::vector<std::string> &devices,
+                                     bool is_initiator,
+                                     int rank,
+                                     int num_init) {
+    if (devices.empty() || devices[0] == "all") {
+        return "all";
+    }
+    const int local_idx = is_initiator ? rank : (rank - num_init);
+    const int n = static_cast<int>(devices.size());
+    return devices[static_cast<size_t>(local_idx >= 0 ? (local_idx % n) : 0)];
 }
 
 bool
@@ -980,6 +1074,9 @@ xferBenchConfig::isObjStorageBackend() {
  **********/
 xferBenchRT *xferBenchUtils::rt = nullptr;
 std::string xferBenchUtils::dev_to_use = "";
+size_t xferBenchUtils::m2n_block_size = 0;
+size_t xferBenchUtils::m2n_batch_size = 1;
+uint64_t xferBenchUtils::m2n_step_seq = 0;
 
 void
 xferBenchUtils::setRT(xferBenchRT *rt) {
@@ -1278,6 +1375,36 @@ xferBenchUtils::validateTransfer(bool is_initiator,
         return true;
     }
 
+    if (IS_MANYTOMANY()) {
+        const bool is_read = (xferBenchConfig::op_type == XFERBENCH_OP_READ);
+        bool local_ok = true;
+        if (is_read == is_initiator) {
+            const int m = xferBenchConfig::num_initiator_dev, n = xferBenchConfig::num_target_dev;
+            const int rank = rt->getRank(), role = is_initiator ? rank : (rank - m);
+            const bool is_vram = (is_initiator ? xferBenchConfig::initiator_seg_type :
+                                                 xferBenchConfig::target_seg_type) ==
+                XFERBENCH_SEG_TYPE_VRAM;
+            const auto edges =
+                buildM2nEdges(xferBenchConfig::m2n_pattern, m, n, m2n_block_size, m2n_batch_size);
+            for (size_t tid = 0; tid < local_lists.size() && !local_lists[tid].empty(); ++tid) {
+                const auto &slab = local_lists[tid][0];
+                const uint64_t salt = m2nStepSalt(m2n_step_seq, tid);
+                for (const auto &e : edges) {
+                    if ((is_initiator ? e.init_idx : e.tgt_idx) != role) {
+                        continue;
+                    }
+                    const size_t loff = is_initiator ? e.init_off : e.tgt_off;
+                    const int peer = is_initiator ? (m + e.tgt_idx) : e.init_idx;
+                    const int src_r = is_read ? (m + e.tgt_idx) : e.init_idx;
+                    const int dst_r = is_read ? e.init_idx : (m + e.tgt_idx);
+                    local_ok &= verifyM2nSlice(slab.addr + loff, e.len, is_vram, slab.devId, loff,
+                                               e.global_off, rank, peer, src_r, dst_r, salt);
+                }
+            }
+        }
+        return syncM2nConsistency(local_ok);
+    }
+
     if (is_initiator) {
         if (xferBenchConfig::op_type == XFERBENCH_OP_READ) {
             return checkConsistency(local_lists);
@@ -1298,14 +1425,14 @@ xferBenchUtils::validateTransfer(bool is_initiator,
 
 void
 xferBenchUtils::printStatsHeader() {
-    if (IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
+    if ((IS_PAIRWISE_AND_SG() || IS_MANYTOMANY()) && rt->getSize() > 2) {
         // clang-format off
         std::cout << std::left
                   << std::setw(20) << "Block Size (B)"
                   << std::setw(15) << "Batch Size"
                   << std::setw(15) << "B/W (GB/Sec)"
                   << std::setw(25) << "Aggregate B/W (GB/Sec)"
-                  << std::setw(20) << "Network Util (%)"
+                  << std::setw(20) << (IS_MANYTOMANY() ? "Goodput (GB/Sec)" : "Network Util (%)")
                   << std::setw(15) << "Avg Lat. (us)"
                   << std::setw(15) << "Avg Prep (us)"
                   << std::setw(15) << "P99 Prep (us)"
@@ -1341,7 +1468,7 @@ xferBenchUtils::printStats(bool is_target,
                            xferBenchStats stats) {
     size_t total_data_transferred = 0;
     double avg_latency = 0, throughput_gb = 0;
-    double totalbw = 0;
+    double totalbw = 0, goodput_gb = 0;
 
     int total_iter = xferBenchConfig::num_iter;
     int per_thread_iter = total_iter / xferBenchConfig::num_threads;
@@ -1352,31 +1479,80 @@ xferBenchUtils::printStats(bool is_target,
     }
 
     // Targets don't participate in reduction - they have no throughput to contribute
-    if (is_target && IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
+    if (is_target && (IS_MANYTOMANY() || (IS_PAIRWISE_AND_SG() && rt->getSize() > 2))) {
         return;
     }
 
     double total_duration = stats.total_duration.avg();
+    const bool multi_m2n = IS_MANYTOMANY() && rt->getSize() > 2;
 
-    total_data_transferred = ((block_size * batch_size) * total_iter); // In Bytes
-    avg_latency = (total_duration / (per_thread_iter * batch_size)); // In microsec
-    if (IS_PAIRWISE_AND_MG() ||
-        (IS_PAIRWISE_AND_SG() && xferBenchConfig::num_initiator_dev > 1 && rt->getSize() == 1)) {
-        total_data_transferred *= xferBenchConfig::num_initiator_dev; // In Bytes
-        avg_latency /= xferBenchConfig::num_initiator_dev; // In microsec
-    }
-
-    throughput_gb = (((double)total_data_transferred / (1000 * 1000 * 1000)) /
-                     (total_duration / 1e6)); // In GB/Sec
-
-    if (IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
-        rt->reduceSumDouble(&throughput_gb, &totalbw, 0);
+    if (IS_MANYTOMANY()) {
+        const int m = xferBenchConfig::num_initiator_dev;
+        const int n = xferBenchConfig::num_target_dev;
+        const int rank = rt->getRank();
+        size_t rank_bytes_per_iter = 0;
+        for (const auto &e :
+             buildM2nEdges(xferBenchConfig::m2n_pattern, m, n, block_size, batch_size)) {
+            if (e.init_idx == rank) {
+                rank_bytes_per_iter += e.len;
+            }
+        }
+        const double rank_bytes =
+            static_cast<double>(rank_bytes_per_iter) * static_cast<double>(total_iter);
+        throughput_gb =
+            (total_duration > 0.0) ? ((rank_bytes / 1e9) / (total_duration / 1e6)) : 0.0;
+        double max_duration = total_duration;
+        if (multi_m2n) {
+            rt->reduceSumDouble(&throughput_gb, &totalbw, 0);
+            if (rank == 0) {
+                for (int i = 1; i < m; ++i) {
+                    double peer_dur = 0.0;
+                    if (rt->recvChar(reinterpret_cast<char *>(&peer_dur), sizeof(peer_dur), i) ==
+                        0) {
+                        max_duration = std::max(max_duration, peer_dur);
+                    }
+                }
+            } else {
+                rt->sendChar(reinterpret_cast<char *>(&total_duration), sizeof(total_duration), 0);
+                return;
+            }
+        } else {
+            totalbw = throughput_gb;
+        }
+        const double base_bytes =
+            static_cast<double>(block_size) * static_cast<double>(batch_size);
+        const double cluster_bytes_per_iter =
+            (xferBenchConfig::m2n_pattern == XFERBENCH_M2N_PATTERN_RESHARD) ?
+            base_bytes :
+            base_bytes * static_cast<double>(m) * static_cast<double>(n);
+        const double cluster_bytes = cluster_bytes_per_iter * static_cast<double>(total_iter);
+        goodput_gb = (max_duration > 0.0) ? ((cluster_bytes / 1e9) / (max_duration / 1e6)) : 0.0;
+        throughput_gb = (m > 0) ? (totalbw / static_cast<double>(m)) : 0.0;
+        avg_latency = (per_thread_iter > 0 && batch_size > 0) ?
+            (max_duration / (static_cast<double>(per_thread_iter) * batch_size)) :
+            0.0;
     } else {
-        totalbw = throughput_gb;
-    }
+        total_data_transferred = ((block_size * batch_size) * total_iter); // In Bytes
+        avg_latency = (total_duration / (per_thread_iter * batch_size)); // In microsec
+        if (IS_PAIRWISE_AND_MG() ||
+            (IS_PAIRWISE_AND_SG() && xferBenchConfig::num_initiator_dev > 1 &&
+             rt->getSize() == 1)) {
+            total_data_transferred *= xferBenchConfig::num_initiator_dev; // In Bytes
+            avg_latency /= xferBenchConfig::num_initiator_dev; // In microsec
+        }
 
-    if (IS_PAIRWISE_AND_SG() && rt->getRank() != 0) {
-        return;
+        throughput_gb = (((double)total_data_transferred / (1000 * 1000 * 1000)) /
+                         (total_duration / 1e6)); // In GB/Sec
+
+        if (IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
+            rt->reduceSumDouble(&throughput_gb, &totalbw, 0);
+        } else {
+            totalbw = throughput_gb;
+        }
+
+        if (IS_PAIRWISE_AND_SG() && rt->getRank() != 0) {
+            return;
+        }
     }
 
     double prepare_duration = stats.prepare_duration.avg();
@@ -1387,14 +1563,16 @@ xferBenchUtils::printStats(bool is_target,
     double transfer_p99_duration = stats.transfer_duration.p99();
 
     // Tabulate print with fixed width for each string
-    if (IS_PAIRWISE_AND_SG() && rt->getSize() > 2) {
+    if ((IS_PAIRWISE_AND_SG() || IS_MANYTOMANY()) && rt->getSize() > 2) {
+        const double col5 =
+            IS_MANYTOMANY() ? goodput_gb : ((totalbw / (rt->getSize() / 2 * MAXBW)) * 100);
         // clang-format off
         std::cout << std::left << std::fixed << std::setprecision(6)
                   << std::setw(20) << block_size
                   << std::setw(15) << batch_size
                   << std::setw(15) << throughput_gb
                   << std::setw(25) << totalbw
-                  << std::setw(20) << (totalbw / (rt->getSize() / 2 * MAXBW)) * 100
+                  << std::setw(20) << col5
                   << std::setprecision(1)
                   << std::setw(15) << avg_latency
                   << std::setw(15) << prepare_duration
@@ -1422,6 +1600,167 @@ xferBenchUtils::printStats(bool is_target,
                   << std::endl;
         // clang-format on
     }
+}
+
+namespace {
+constexpr size_t kM2nStageChunk = 4U * 1024U * 1024U;
+
+inline uint64_t splitMix64(uint64_t x) noexcept {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline uint8_t m2nByte(uint64_t key, size_t gpos) noexcept {
+    return static_cast<uint8_t>((splitMix64(key ^ (gpos >> 3)) >> ((gpos & 7U) * 8U)) & 0xFFU);
+}
+
+inline uint64_t m2nKey(int src, int dst, uint64_t salt) noexcept {
+    return salt ^ (uint64_t(uint32_t(src)) << 32) ^ (uint64_t(uint32_t(dst)) * 0x9e3779b97f4a7c15ULL);
+}
+
+void fillHost(uint8_t *buf, size_t len, size_t goff, uint64_t key) noexcept {
+    size_t i = 0;
+    while (i < len && ((goff + i) & 7U)) { buf[i] = m2nByte(key, goff + i); ++i; }
+    for (; i + 8U <= len; i += 8U) {
+        uint64_t w = splitMix64(key ^ ((goff + i) >> 3));
+        std::memcpy(buf + i, &w, 8U);
+    }
+    while (i < len) { buf[i] = m2nByte(key, goff + i); ++i; }
+}
+
+bool copyDev(void *dst, const void *src, size_t len, int dev, bool h2d) {
+#if HAVE_CUDA
+    return cudaSetDevice(dev) == cudaSuccess &&
+        cudaMemcpy(dst, src, len, h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost) == cudaSuccess &&
+        cudaDeviceSynchronize() == cudaSuccess;
+#elif HAVE_ROCM
+    return hipSetDevice(dev) == hipSuccess &&
+        hipMemcpy(dst, src, len, h2d ? hipMemcpyHostToDevice : hipMemcpyDeviceToHost) == hipSuccess &&
+        hipDeviceSynchronize() == hipSuccess;
+#else
+    (void)dst; (void)src; (void)len; (void)dev; (void)h2d;
+    return false;
+#endif
+}
+} // namespace
+
+std::vector<M2nEdge> xferBenchUtils::buildM2nEdges(
+    const std::string &pattern, int num_init, int num_tgt, size_t block_size, size_t batch_size) {
+    std::vector<M2nEdge> edges;
+    if (num_init <= 0 || num_tgt <= 0 || block_size == 0 || batch_size == 0 ||
+        block_size > std::numeric_limits<size_t>::max() / batch_size) {
+        return edges;
+    }
+    const size_t total = block_size * batch_size;
+    if (pattern == XFERBENCH_M2N_PATTERN_RESHARD) {
+        const size_t m = size_t(num_init), n = size_t(num_tgt);
+        const size_t sq = total / m, sr = total % m, dq = total / n, dr = total % n;
+        for (int i = 0; i < num_init; ++i) {
+            const size_t iu = size_t(i), s_lo = iu * sq + std::min(iu, sr);
+            const size_t s_hi = s_lo + sq + (iu < sr ? 1U : 0U);
+            for (int j = 0; j < num_tgt && s_lo < s_hi; ++j) {
+                const size_t ju = size_t(j), d_lo = ju * dq + std::min(ju, dr);
+                const size_t d_hi = d_lo + dq + (ju < dr ? 1U : 0U);
+                const size_t lo = std::max(s_lo, d_lo), hi = std::min(s_hi, d_hi);
+                if (lo < hi) {
+                    edges.push_back(M2nEdge{i, j, lo - s_lo, lo - d_lo, hi - lo, lo});
+                }
+            }
+        }
+    } else if (pattern == XFERBENCH_M2N_PATTERN_ALL_TO_ALL) {
+        for (int i = 0; i < num_init; ++i) {
+            for (int j = 0; j < num_tgt; ++j) {
+                const size_t gidx = size_t(i) * size_t(num_tgt) + size_t(j);
+                edges.push_back(M2nEdge{i, j, size_t(j) * total, size_t(i) * total, total, gidx * total});
+            }
+        }
+    }
+    return edges;
+}
+
+bool xferBenchUtils::fillM2nSlice(uintptr_t addr, size_t len, bool is_vram, int dev_id,
+                                  size_t global_off, int src_rank, int dst_rank, uint64_t salt) {
+    if (len == 0) { return true; }
+    const uint64_t key = m2nKey(src_rank, dst_rank, salt);
+    if (!is_vram) { fillHost(reinterpret_cast<uint8_t *>(addr), len, global_off, key); return true; }
+    std::vector<uint8_t> stage(std::min(len, kM2nStageChunk));
+    for (size_t off = 0; off < len; off += stage.size()) {
+        const size_t n = std::min(stage.size(), len - off);
+        fillHost(stage.data(), n, global_off + off, key);
+        if (!copyDev(reinterpret_cast<void *>(addr + off), stage.data(), n, dev_id, true)) { return false; }
+    }
+    return true;
+}
+
+bool xferBenchUtils::poisonM2nBuffer(uintptr_t addr, size_t len, bool is_vram, int dev_id, uint8_t val) {
+    if (len == 0) { return true; }
+    if (!is_vram) { std::memset(reinterpret_cast<void *>(addr), val, len); return true; }
+#if HAVE_CUDA
+    return cudaSetDevice(dev_id) == cudaSuccess &&
+        cudaMemset(reinterpret_cast<void *>(addr), val, len) == cudaSuccess &&
+        cudaDeviceSynchronize() == cudaSuccess;
+#elif HAVE_ROCM
+    return hipSetDevice(dev_id) == hipSuccess &&
+        hipMemset(reinterpret_cast<void *>(addr), val, len) == hipSuccess &&
+        hipDeviceSynchronize() == hipSuccess;
+#else
+    (void)addr; (void)dev_id; (void)val;
+    return false;
+#endif
+}
+
+bool xferBenchUtils::verifyM2nSlice(uintptr_t addr, size_t len, bool is_vram, int dev_id,
+                                    size_t local_off, size_t global_off, int rank, int peer_rank,
+                                    int src_rank, int dst_rank, uint64_t salt) {
+    if (len == 0) { return true; }
+    const uint64_t key = m2nKey(src_rank, dst_rank, salt);
+    std::vector<uint8_t> stage(is_vram ? std::min(len, kM2nStageChunk) : 0U);
+    size_t mismatches = 0, first_off = 0;
+    uint8_t first_exp = 0, first_got = 0;
+    for (size_t off = 0; off < len;) {
+        const size_t n = is_vram ? std::min(stage.size(), len - off) : len;
+        const uint8_t *ptr = reinterpret_cast<const uint8_t *>(addr + off);
+        if (is_vram) {
+            if (!copyDev(stage.data(), ptr, n, dev_id, false)) { return false; }
+            ptr = stage.data();
+        }
+        for (size_t i = 0; i < n;) {
+            const size_t gpos = global_off + off + i;
+            if ((gpos & 7U) == 0U && i + 8U <= n) {
+                uint64_t got_w = 0;
+                std::memcpy(&got_w, ptr + i, 8U);
+                if (got_w == splitMix64(key ^ (gpos >> 3))) { i += 8U; continue; }
+            }
+            const uint8_t exp_b = m2nByte(key, gpos);
+            if (ptr[i] != exp_b) {
+                if (mismatches++ == 0) { first_off = off + i; first_exp = exp_b; first_got = ptr[i]; }
+            }
+            ++i;
+        }
+        off += n;
+    }
+    if (mismatches > 0) {
+        std::cerr << "[Rank " << rank << "] Consistency failed: peer=" << peer_rank
+                  << " local_off=" << (local_off + first_off) << " global_off=" << (global_off + first_off)
+                  << " expected=0x" << std::hex << unsigned(first_exp) << " actual=0x"
+                  << unsigned(first_got) << std::dec << " mismatches=" << mismatches << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool xferBenchUtils::syncM2nConsistency(bool local_ok) {
+    int ok = local_ok ? 1 : 0;
+    if (rt->getRank() == 0) {
+        for (int r = 1, peer_ok = 0; r < rt->getSize(); ++r) {
+            ok = (rt->recvInt(&peer_ok, r) == 0 && ok && peer_ok) ? 1 : 0;
+        }
+    } else if (rt->sendInt(&ok, 0) != 0) {
+        return false;
+    }
+    return rt->broadcastInt(&ok, 1, 0) == 0 && ok != 0;
 }
 
 std::string

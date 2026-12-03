@@ -22,6 +22,16 @@ if gtest_dep.found()
        env: nixlbench_test_env,
        timeout: 180,
        suite: 'nixlbench')
+
+  nixlbench_m2n_tests = executable(
+    'nixlbench_m2n_tests',
+    ['m2n_unit_test.cpp'],
+    include_directories: inc_dir,
+    link_with: [utils_lib, nixlbench_runtimes],
+    dependencies: deps + [gtest_dep],
+    install: false,
+  )
+  test('nixlbench_m2n_tests', nixlbench_m2n_tests, timeout: 60, suite: 'nixlbench')
 else
   message('GoogleTest not found. Skipping NIXLBench tests.')
 endif

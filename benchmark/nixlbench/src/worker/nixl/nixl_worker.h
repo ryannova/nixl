@@ -48,6 +48,10 @@ class xferBenchNixlWorker: public xferBenchWorker {
         std::vector<GusliDeviceConfig> gusli_devices;
         std::string remote_agent_name;
         std::optional<xferBenchIOV> completion_counter_iov;
+        std::vector<std::string> m2n_peer_agents_;
+        std::vector<std::vector<xferBenchIOV>> m2n_remote_slabs_;
+        std::vector<M2nEdge> m2n_edges_;
+        bool m2n_slabs_exchanged_ = false;
 
     public:
         explicit xferBenchNixlWorker(const std::vector<std::string> &devices);
@@ -101,6 +105,9 @@ class xferBenchNixlWorker: public xferBenchWorker {
                                        uint64_t expected_value,
                                        const char *phase,
                                        const std::function<void()> &checkLiveness);
+
+        bool
+        prepareM2nConsistency();
 
         std::mt19937_64 default_rng_;
 };

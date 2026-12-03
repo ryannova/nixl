@@ -118,7 +118,13 @@ static int processBatchSizes(xferBenchWorker &worker,
              batch_size <= xferBenchConfig::max_batch_size;
          batch_size *= 2) {
         size_t effective_batch = batch_size * xferBenchConfig::pipeline_depth;
-        auto local_trans_lists =
+        if (IS_MANYTOMANY()) {
+            xferBenchUtils::m2n_block_size = block_size;
+            xferBenchUtils::m2n_batch_size = batch_size;
+            ++xferBenchUtils::m2n_step_seq;
+        }
+        auto local_trans_lists = IS_MANYTOMANY() ?
+            iov_lists :
             createTransferDescLists(worker, iov_lists, block_size, effective_batch, num_threads);
 
         if (worker.isTarget()) {
@@ -129,6 +135,9 @@ static int processBatchSizes(xferBenchWorker &worker,
 
             worker.exchangeIOV(local_trans_lists, block_size);
             worker.poll(block_size);
+            if (IS_MANYTOMANY() && worker.signaled()) {
+                return EXIT_FAILURE;
+            }
 
             if (!xferBenchUtils::validateTransfer(false, local_trans_lists, local_trans_lists)) {
                 return EXIT_FAILURE;

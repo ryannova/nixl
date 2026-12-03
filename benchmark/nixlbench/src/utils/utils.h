@@ -124,6 +124,10 @@
 #define XFERBENCH_SCHEME_ONE_TO_MANY "onetomany"
 #define XFERBENCH_SCHEME_MANY_TO_ONE "manytoone"
 #define XFERBENCH_SCHEME_TP "tp"
+#define XFERBENCH_SCHEME_MANY_TO_MANY "manytomany"
+
+#define XFERBENCH_M2N_PATTERN_RESHARD "reshard"
+#define XFERBENCH_M2N_PATTERN_ALL_TO_ALL "all_to_all"
 
 // Operation types
 #define XFERBENCH_OP_READ "READ"
@@ -153,6 +157,16 @@
 #define IS_PAIRWISE_AND_MG()                                 \
     (XFERBENCH_SCHEME_PAIRWISE == xferBenchConfig::scheme && \
      XFERBENCH_MODE_MG == xferBenchConfig::mode)
+#define IS_MANYTOMANY() (XFERBENCH_SCHEME_MANY_TO_MANY == xferBenchConfig::scheme)
+
+struct M2nEdge {
+    int init_idx;
+    int tgt_idx;
+    size_t init_off;
+    size_t tgt_off;
+    size_t len;
+    size_t global_off;
+};
 
 class xferBenchConfig {
 public:
@@ -162,6 +176,7 @@ public:
     static std::string initiator_seg_type;
     static std::string target_seg_type;
     static std::string scheme;
+    static std::string m2n_pattern;
     static std::string mode;
     static std::string op_type;
     static bool check_consistency;
@@ -243,6 +258,11 @@ public:
     printSeparator(const char sep = '-');
     static std::vector<std::string>
     parseDeviceList();
+    static std::string
+    selectDeviceForRank(const std::vector<std::string> &devices,
+                        bool is_initiator,
+                        int rank,
+                        int num_init);
     static bool
     isStorageBackend();
     static bool
@@ -409,6 +429,22 @@ public:
     printStatsHeader();
     static void
     printStats(bool is_target, size_t block_size, size_t batch_size, xferBenchStats stats);
+
+    static size_t m2n_block_size, m2n_batch_size;
+    static uint64_t m2n_step_seq;
+    static uint64_t m2nStepSalt(uint64_t step_seq, size_t tid) noexcept {
+        return 0x9e3779b97f4a7c15ULL ^ (step_seq * 0xbf58476d1ce4e5b9ULL) ^
+            (uint64_t(tid) * 0x94d049bb133111ebULL);
+    }
+    static std::vector<M2nEdge> buildM2nEdges(
+        const std::string &pattern, int num_init, int num_tgt, size_t block_size, size_t batch_size);
+    static bool fillM2nSlice(uintptr_t addr, size_t len, bool is_vram, int dev_id,
+                             size_t global_off, int src_rank, int dst_rank, uint64_t salt);
+    static bool poisonM2nBuffer(uintptr_t addr, size_t len, bool is_vram, int dev_id, uint8_t val);
+    static bool verifyM2nSlice(uintptr_t addr, size_t len, bool is_vram, int dev_id,
+                               size_t local_off, size_t global_off, int rank, int peer_rank,
+                               int src_rank, int dst_rank, uint64_t salt);
+    static bool syncM2nConsistency(bool local_ok);
 };
 
 #endif

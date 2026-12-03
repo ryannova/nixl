@@ -135,7 +135,9 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     dev_meta.useProgThread = enable_pt;
     dev_meta.syncMode = sync_mode;
 
-    agent = new nixlAgent(name, dev_meta);
+    const std::string agent_name =
+        IS_MANYTOMANY() ? (name + "_" + std::to_string(rank)) : name;
+    agent = new nixlAgent(agent_name, dev_meta);
 
     agent->getAvailPlugins(plugins);
 
@@ -156,14 +158,10 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
     if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_UCX)) {
         backend_params["num_threads"] = std::to_string(xferBenchConfig::progress_threads);
 
-        // No need to set device_list if all is specified
-        // fallback to backend preference
-        if (devices[0] != "all" && devices.size() >= 1) {
-            if (isInitiator()) {
-                backend_params["device_list"] = devices[rank];
-            } else {
-                backend_params["device_list"] = devices[rank - xferBenchConfig::num_initiator_dev];
-            }
+        // No need to set device_list if all is specified; use role-local modulo indexing.
+        if (!devices.empty() && devices[0] != "all") {
+            backend_params["device_list"] = xferBenchConfig::selectDeviceForRank(
+                devices, isInitiator(), rank, xferBenchConfig::num_initiator_dev);
         }
 
         if (gethostname(hostname, 256)) {
@@ -174,8 +172,10 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         backend_params["num_workers"] = std::to_string(xferBenchConfig::num_threads + 1);
 
         std::cout << "Init nixl worker, dev "
-                  << (("all" == devices[0]) ? "all" : backend_params["device_list"]) << " rank "
-                  << rank << ", type " << name << ", hostname " << hostname << std::endl;
+                  << ((devices.empty() || "all" == devices[0]) ? "all" :
+                                                                 backend_params["device_list"])
+                  << " rank " << rank << ", type " << name << ", hostname " << hostname
+                  << std::endl;
     } else if (0 == xferBenchConfig::backend.compare(XFERBENCH_BACKEND_LIBFABRIC)) {
         backend_params["num_threads"] = std::to_string(xferBenchConfig::progress_threads);
 
@@ -189,7 +189,9 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
         // upstream: https://github.com/ofiwg/libfabric/pull/11804
         int nc_count = neuronCoreCount();
 
-        std::cout << "Init nixl worker, dev " << (("all" == devices[0]) ? "all" : devices[rank])
+        std::cout << "Init nixl worker, dev "
+                  << xferBenchConfig::selectDeviceForRank(
+                         devices, isInitiator(), rank, xferBenchConfig::num_initiator_dev)
                   << " rank " << rank << ", type " << name << ", hostname " << hostname
                   << ", nc_count " << nc_count << ", post threads "
                   << xferBenchConfig::progress_threads << std::endl;
@@ -599,6 +601,9 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
     prop.location.id = devid;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
 
+    // Initialize CUDA primary context before Driver API calls on cold ranks.
+    CHECK_CUDA_ERROR(cudaFree(0), "Failed to initialize CUDA primary context");
+
     // Get the allocation granularity
     size_t granularity = 0;
     CHECK_CUDA_DRIVER_ERROR(
@@ -625,7 +630,7 @@ getVramDescCudaVmm(int devid, size_t buffer_size, uint8_t memset_value) {
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = devid;
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    CHECK_CUDA_DRIVER_ERROR(cuMemSetAccess(addr, buffer_size, &access, 1), "Failed to set access");
+    CHECK_CUDA_DRIVER_ERROR(cuMemSetAccess(addr, padded_size, &access, 1), "Failed to set access");
 
     // Set memory content based on role
     CHECK_CUDA_DRIVER_ERROR(cuMemsetD8(addr, memset_value, buffer_size),
@@ -644,7 +649,7 @@ static void
 cleanupVramCuda(xferBenchIOV &iov) {
     CHECK_CUDA_ERROR(cudaSetDevice(iov.devId), "Failed to set device");
     if (xferBenchConfig::enable_vmm) {
-        CHECK_CUDA_DRIVER_ERROR(cuMemUnmap(iov.addr, iov.len), "Failed to unmap memory");
+        CHECK_CUDA_DRIVER_ERROR(cuMemUnmap(iov.addr, iov.padded_size), "Failed to unmap memory");
         CHECK_CUDA_DRIVER_ERROR(cuMemRelease(iov.handle), "Failed to release memory");
         CHECK_CUDA_DRIVER_ERROR(cuMemAddressFree(iov.addr, iov.padded_size),
                                 "Failed to free reserved address");
@@ -1015,7 +1020,14 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
     } else if (isTarget()) {
         num_devices = xferBenchConfig::num_target_dev;
     }
-    buffer_size = xferBenchConfig::total_buffer_size / (num_devices * num_threads);
+    const size_t denom = num_devices * static_cast<size_t>(num_threads);
+    buffer_size = IS_MANYTOMANY() ?
+        ((xferBenchConfig::total_buffer_size / denom) +
+         (xferBenchConfig::total_buffer_size % denom != 0 ? 1U : 0U)) :
+        (xferBenchConfig::total_buffer_size / denom);
+    if (IS_MANYTOMANY()) {
+        num_devices = 1;
+    }
 
     if (xferBenchConfig::storage_enable_direct) {
         if (xferBenchConfig::page_size == 0) {
@@ -1145,6 +1157,23 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
         }
     }
 
+    const int role_idx = isInitiator() ? rt->getRank() :
+                                         (rt->getRank() - xferBenchConfig::num_initiator_dev);
+    int m2n_gpu_dev = std::max(0, role_idx);
+    if (IS_MANYTOMANY() && seg_type == VRAM_SEG) {
+#if HAVE_CUDA
+        int dev_cnt = 0;
+        if (cudaGetDeviceCount(&dev_cnt) == cudaSuccess && dev_cnt > 0) {
+            m2n_gpu_dev %= dev_cnt;
+        }
+#elif HAVE_ROCM
+        int dev_cnt = 0;
+        if (hipGetDeviceCount(&dev_cnt) == hipSuccess && dev_cnt > 0) {
+            m2n_gpu_dev %= dev_cnt;
+        }
+#endif
+    }
+
     for (int list_idx = 0; list_idx < num_threads; list_idx++) {
         std::vector<xferBenchIOV> iov_list;
         for (i = 0; i < num_devices; i++) {
@@ -1153,15 +1182,17 @@ xferBenchNixlWorker::allocateMemory(int num_threads) {
             switch (seg_type) {
             case DRAM_SEG: {
                 // For GUSLI backend, use device ID from parsed configuration
-                int mem_dev_id = (XFERBENCH_BACKEND_GUSLI == xferBenchConfig::backend &&
-                                  !gusli_devices.empty()) ?
-                    gusli_devices[i].device_id :
-                    i;
+                int mem_dev_id = IS_MANYTOMANY() ?
+                    std::max(0, role_idx) :
+                    ((XFERBENCH_BACKEND_GUSLI == xferBenchConfig::backend &&
+                      !gusli_devices.empty()) ?
+                         gusli_devices[i].device_id :
+                         static_cast<int>(i));
                 basic_desc = initBasicDescDram(buffer_size, mem_dev_id);
                 break;
             }
             case VRAM_SEG:
-                basic_desc = initBasicDescVram(buffer_size, i);
+                basic_desc = initBasicDescVram(buffer_size, IS_MANYTOMANY() ? m2n_gpu_dev : i);
                 break;
             default:
                 std::cerr << "Unsupported mem type: " << seg_type << std::endl;
@@ -1238,6 +1269,35 @@ xferBenchNixlWorker::deallocateMemory(std::vector<std::vector<xferBenchIOV>> &io
 
     local_regs_.clear();
     iov_lists.clear();
+    m2n_remote_slabs_.clear();
+    m2n_edges_.clear();
+    m2n_slabs_exchanged_ = false;
+}
+
+static bool
+bipartiteExchangeStrings(xferBenchRT *rt, bool is_target, int m, int n,
+                         const std::string &send_blob, std::vector<std::string> &recv_blobs) {
+    if (is_target) {
+        int sz = static_cast<int>(send_blob.size());
+        for (int i = 0; i < m; ++i) {
+            if (rt->sendInt(&sz, i) != 0 ||
+                rt->sendChar(const_cast<char *>(send_blob.data()), send_blob.size(), i) != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+    recv_blobs.resize(size_t(n));
+    for (int j = 0, sz = 0; j < n; ++j) {
+        if (rt->recvInt(&sz, m + j) != 0 || sz <= 0) {
+            return false;
+        }
+        recv_blobs[size_t(j)].assign(size_t(sz), '\0');
+        if (rt->recvChar(recv_blobs[size_t(j)].data(), size_t(sz), m + j) != 0) {
+            return false;
+        }
+    }
+    return true;
 }
 
 int
@@ -1246,6 +1306,27 @@ xferBenchNixlWorker::exchangeMetadata() {
 
     // Skip metadata exchange for storage backends or when ETCD is not available
     if (xferBenchConfig::isStorageBackend()) {
+        return 0;
+    }
+
+    if (IS_MANYTOMANY()) {
+        std::string local_md;
+        std::vector<std::string> remote_mds;
+        if (isTarget() && agent->getLocalMD(local_md) != NIXL_SUCCESS) {
+            return -1;
+        }
+        if (!bipartiteExchangeStrings(rt, isTarget(), xferBenchConfig::num_initiator_dev,
+                                      xferBenchConfig::num_target_dev, local_md, remote_mds)) {
+            return -1;
+        }
+        if (isInitiator()) {
+            m2n_peer_agents_.resize(remote_mds.size());
+            for (size_t j = 0; j < remote_mds.size(); ++j) {
+                if (agent->loadRemoteMD(remote_mds[j], m2n_peer_agents_[j]) != NIXL_SUCCESS) {
+                    return -1;
+                }
+            }
+        }
         return 0;
     }
 
@@ -1308,6 +1389,43 @@ xferBenchNixlWorker::exchangeIOV(const std::vector<std::vector<xferBenchIOV>> &l
                                  size_t block_size) {
     std::vector<std::vector<xferBenchIOV>> res;
     int desc_str_sz;
+
+    if (IS_MANYTOMANY()) {
+        const int m = xferBenchConfig::num_initiator_dev, n = xferBenchConfig::num_target_dev;
+        if (!m2n_slabs_exchanged_) {
+            std::string local_blob;
+            std::vector<std::string> remote_blobs;
+            if (isTarget()) {
+                std::vector<xferBenchIOV> slabs;
+                for (const auto &v : local_iovs) { slabs.push_back(v.at(0)); }
+                nixlSerDes sd;
+                nixl_xfer_dlist_t ld(seg_type);
+                iovListToNixlXferDlist(slabs, ld);
+                ld.serialize(&sd);
+                local_blob = sd.exportStr();
+            }
+            if (!bipartiteExchangeStrings(rt, isTarget(), m, n, local_blob, remote_blobs)) {
+                rt->cleanupForExit();
+                std::_Exit(EXIT_FAILURE);
+            }
+            m2n_remote_slabs_.resize(remote_blobs.size());
+            for (size_t j = 0; j < remote_blobs.size(); ++j) {
+                nixlSerDes sd;
+                sd.importStr(remote_blobs[j]);
+                nixl_xfer_dlist_t rd(&sd);
+                m2n_remote_slabs_[j] = nixlXferDlistToIOVList(rd);
+            }
+            m2n_slabs_exchanged_ = true;
+        }
+        m2n_edges_.clear();
+        const int role = isInitiator() ? rt->getRank() : (rt->getRank() - m);
+        for (const auto &e : xferBenchUtils::buildM2nEdges(
+                 xferBenchConfig::m2n_pattern, m, n, block_size, xferBenchUtils::m2n_batch_size)) {
+            if ((isInitiator() ? e.init_idx : e.tgt_idx) == role) { m2n_edges_.push_back(e); }
+        }
+        synchronize();
+        return res;
+    }
 
     if (xferBenchConfig::isStorageBackend()) {
         size_t fd_idx = 0;
@@ -1888,6 +2006,122 @@ execTransfer(nixlAgent *agent,
 }
 
 static int
+execM2nTransfer(nixlAgent *agent, nixlBackendH *backend_engine,
+                const std::vector<std::vector<xferBenchIOV>> &local_iovs,
+                const std::vector<std::vector<xferBenchIOV>> &remote_slabs,
+                const std::vector<std::string> &peer_agents, const std::vector<M2nEdge> &edges,
+                nixl_xfer_op_t op, int num_iter, int num_threads, xferBenchStats &stats,
+                const std::atomic<int> *terminate_ptr) {
+    stats.clear();
+    if (edges.empty() || num_iter <= 0) { stats.total_duration.add(0.0); return 0; }
+    const size_t depth = size_t(std::min(xferBenchConfig::pipeline_depth, num_iter));
+    const size_t npeers = edges.size();
+    const bool recreate = xferBenchConfig::recreate_xfer;
+    std::atomic<int> err{0};
+    xferBenchTimer total_timer;
+#pragma omp parallel num_threads(num_threads)
+    {
+        const size_t tid = size_t(omp_get_thread_num());
+        const xferBenchIOV &lslab = local_iovs[tid][0];
+        xferBenchStats ts;
+        ts.reserve(size_t(num_iter) * npeers);
+        nixl_opt_args_t params;
+        params.notif = "0xBEEF";
+        std::vector<slotState> slots(npeers * depth);
+        std::vector<int> issued(npeers, 0);
+        int local_err = 0;
+        for (size_t p = 0; p < npeers; ++p) {
+            const auto &e = edges[p];
+            const auto &rslab = remote_slabs[size_t(e.tgt_idx)][tid];
+            for (size_t s = 0; s < depth; ++s) {
+                slots[p * depth + s].local_iov.emplace_back(lslab.addr + e.init_off, e.len, lslab.devId);
+                slots[p * depth + s].remote_iov.emplace_back(rslab.addr + e.tgt_off, e.len, rslab.devId);
+            }
+        }
+        auto stopped = [&]() { return terminate_ptr && terminate_ptr->load(); };
+        for (size_t s = 0; s < depth && !local_err; ++s) {
+            for (size_t p = 0; p < npeers && !local_err; ++p) {
+                auto &slot = slots[p * depth + s];
+                if (stopped() ||
+                    prepareSlot(agent, backend_engine, op, peer_agents[size_t(edges[p].tgt_idx)],
+                                params, ts, slot) != NIXL_SUCCESS ||
+                    postSlot(agent, ts, slot) != NIXL_SUCCESS) {
+                    local_err = -1;
+                } else {
+                    ++issued[p];
+                }
+            }
+        }
+        for (size_t done = 0, goal = npeers * size_t(num_iter); !local_err && done < goal;) {
+            if (stopped()) { local_err = -1; break; }
+            for (size_t p = 0; p < npeers && !local_err; ++p) {
+                const auto &tgt = peer_agents[size_t(edges[p].tgt_idx)];
+                for (size_t s = 0; s < depth; ++s) {
+                    auto &slot = slots[p * depth + s];
+                    if (!slot.in_flight) { continue; }
+                    nixl_status_t rc = agent->getXferStatus(slot.req);
+                    if (rc == NIXL_IN_PROG) { continue; }
+                    if (rc != NIXL_SUCCESS) { local_err = -1; break; }
+                    ++done;
+                    ts.transfer_duration.add(nixlTime::getUs() - slot.post_ts);
+                    slot.in_flight = false;
+                    if (issued[p] < num_iter) {
+                        if ((recreate && (recycleSlot(agent, backend_engine, slot) != NIXL_SUCCESS ||
+                                          prepareSlot(agent, backend_engine, op, tgt, params, ts, slot) != NIXL_SUCCESS)) ||
+                            postSlot(agent, ts, slot) != NIXL_SUCCESS) {
+                            local_err = -1; break;
+                        }
+                        ++issued[p];
+                    }
+                }
+            }
+        }
+        cleanupSlots(agent, backend_engine, slots);
+        if (local_err) { err.store(-1); }
+#pragma omp critical
+        { stats.add(ts); }
+    }
+    stats.total_duration.add(total_timer.lap());
+    return err.load();
+}
+
+bool
+xferBenchNixlWorker::prepareM2nConsistency() {
+    if (!xferBenchConfig::check_consistency) {
+        return true;
+    }
+    const bool is_read = (xferBenchConfig::op_type == XFERBENCH_OP_READ);
+    const bool is_source = (is_read != isInitiator());
+    const bool is_vram = (seg_type == VRAM_SEG);
+    const int m = xferBenchConfig::num_initiator_dev;
+    const uint8_t sentinel = static_cast<uint8_t>(0xDE ^ (xferBenchUtils::m2n_step_seq & 0xFFU));
+    size_t max_end = 0;
+    for (const auto &e : m2n_edges_) {
+        max_end = std::max(max_end, (isInitiator() ? e.init_off : e.tgt_off) + e.len);
+    }
+    for (size_t tid = 0; tid < local_regs_.size(); ++tid) {
+        const auto &slab = local_regs_[tid].iovs()[0];
+        if (!is_source) {
+            if (!xferBenchUtils::poisonM2nBuffer(slab.addr, max_end, is_vram, slab.devId, sentinel)) {
+                return false;
+            }
+            continue;
+        }
+        const uint64_t salt = xferBenchUtils::m2nStepSalt(xferBenchUtils::m2n_step_seq, tid);
+        for (const auto &e : m2n_edges_) {
+            const size_t off = isInitiator() ? e.init_off : e.tgt_off;
+            const int src_r = is_read ? (m + e.tgt_idx) : e.init_idx;
+            const int dst_r = is_read ? e.init_idx : (m + e.tgt_idx);
+            if (!xferBenchUtils::fillM2nSlice(
+                    slab.addr + off, e.len, is_vram, slab.devId, e.global_off, src_r, dst_r, salt)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static int
 execDeviceTransfer(nixlMemViewH local_mvh,
                    nixlMemViewH remote_mvh,
                    const int num_iter,
@@ -2049,6 +2283,30 @@ xferBenchNixlWorker::transfer(size_t block_size,
         remote_mvh = prepareGPURemoteView(remote_iovs);
     }
 
+    if (IS_MANYTOMANY()) {
+        if (skip > 0) {
+            ret = execM2nTransfer(agent, backend_engine, local_iovs, m2n_remote_slabs_,
+                                  m2n_peer_agents_, m2n_edges_, xfer_op, skip,
+                                  xferBenchConfig::num_threads, stats, &terminate);
+            if (ret < 0) {
+                return std::variant<xferBenchStats, int>(ret);
+            }
+        }
+        synchronize();
+        if (xferBenchConfig::check_consistency &&
+            !xferBenchUtils::syncM2nConsistency(prepareM2nConsistency())) {
+            return std::variant<xferBenchStats, int>(-1);
+        }
+        ret = execM2nTransfer(agent, backend_engine, local_iovs, m2n_remote_slabs_,
+                              m2n_peer_agents_, m2n_edges_, xfer_op, num_iter,
+                              xferBenchConfig::num_threads, stats, &terminate);
+        if (ret < 0) {
+            return std::variant<xferBenchStats, int>(ret);
+        }
+        synchronize();
+        return std::variant<xferBenchStats, int>(stats);
+    }
+
     if (skip > 0) {
         if (xferBenchConfig::use_device_api) {
             ret = execDeviceTransfer(local_mvh,
@@ -2156,25 +2414,53 @@ xferBenchNixlWorker::poll(size_t block_size) {
         return;
     }
 
+    auto reachedNotifs = [&](int target_cnt) {
+        if (!IS_MANYTOMANY()) {
+            return static_cast<int>(notifs["initiator"].size()) >= target_cnt;
+        }
+        for (const auto &e : m2n_edges_) {
+            auto it = notifs.find("initiator_" + std::to_string(e.init_idx));
+            if (it == notifs.end() || static_cast<int>(it->second.size()) < target_cnt) {
+                return false;
+            }
+        }
+        return true;
+    };
+
     /* Ensure warmup is done*/
-    do {
-        status = agent->getNotifs(notifs);
-        checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS && skip != int(notifs["initiator"].size()));
+    if (skip > 0 && (!IS_MANYTOMANY() || !m2n_edges_.empty())) {
+        while (!signaled() && !reachedNotifs(skip)) {
+            status = agent->getNotifs(notifs);
+            if (status != NIXL_SUCCESS) {
+                break;
+            }
+            checkLiveness();
+        }
+    }
     synchronize();
 
+    if (IS_MANYTOMANY() && xferBenchConfig::check_consistency &&
+        !xferBenchUtils::syncM2nConsistency(prepareM2nConsistency())) {
+        terminate.store(1);
+        return;
+    }
+
     /* Polling for actual iterations*/
-    do {
-        status = agent->getNotifs(notifs);
-        checkLiveness();
-    } while (!signaled() && status == NIXL_SUCCESS &&
-             total_iter != int(notifs["initiator"].size()));
+    if (!IS_MANYTOMANY() || !m2n_edges_.empty()) {
+        while (!signaled() && !reachedNotifs(total_iter)) {
+            status = agent->getNotifs(notifs);
+            if (status != NIXL_SUCCESS) {
+                break;
+            }
+            checkLiveness();
+        }
+    }
     synchronize();
 }
 
 int
 xferBenchNixlWorker::synchronizeStart() {
-    if (IS_PAIRWISE_AND_SG()) {
+    if (IS_PAIRWISE_AND_SG() || IS_MANYTOMANY()) {
         std::cout << "Waiting for all processes to start... (expecting " << rt->getSize()
                   << " total: " << xferBenchConfig::num_initiator_dev << " initiators and "
                   << xferBenchConfig::num_target_dev << " targets)" << std::endl;
