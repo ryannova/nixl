@@ -143,13 +143,6 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
       default_rng_(getRandomSeed()) {
     seg_type = GET_SEG_TYPE(isInitiator());
 
-#if HAVE_CUDA
-    if ((xferBenchConfig::initiator_seg_type == "VRAM") ||
-        (xferBenchConfig::target_seg_type == "VRAM")) {
-        initCudaContext();
-    }
-#endif
-
     int rank;
     std::string backend_name;
     nixl_b_params_t backend_params;
@@ -509,6 +502,14 @@ xferBenchNixlWorker::xferBenchNixlWorker(const std::vector<std::string> &devices
 
     CHECK_NIXL_ERROR(agent->createBackend(backend_name, backend_params, backend_engine),
                      "createBackend failed!");
+
+#if HAVE_CUDA
+    if ((seg_type == DRAM_SEG) &&
+        ((xferBenchConfig::initiator_seg_type == "VRAM") ||
+         (xferBenchConfig::target_seg_type == "VRAM"))) {
+        initCudaContext();
+    }
+#endif
 
     // Refresh the cached mem list from the instantiated engine. Plugins like LIBFABRIC
     // only report VRAM_SEG after runtime feature detection (e.g. CUDA HMEM), so the
