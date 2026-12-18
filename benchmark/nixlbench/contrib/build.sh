@@ -23,6 +23,10 @@ NIXL_BUILD_CONTEXT_ARGS="--build-context nixl=$NIXL_SRC"
 NIXL_BENCH_BUILD_CONTEXT_ARGS="--build-context nixlbench=$BUILD_CONTEXT/"
 DOCKER_FILE="${SOURCE_DIR}/Dockerfile"
 UCX_SRC=""
+UCX_REPO=""
+UCX_REF=""
+UCX_WITH_GDA=""
+USE_BASE_UCX=0
 UCX_BUILD_CONTEXT_ARGS=""
 BUILD_TYPE="release"
 EFA_VERSION=""
@@ -135,9 +139,34 @@ get_options() {
                 missing_requirement $1
             fi
             ;;
+        --ucx-ref)
+            if [ "$2" ]; then
+                UCX_REF=$2
+                shift
+            else
+                missing_requirement $1
+            fi
+            ;;
+        --ucx-repo)
+            if [ "$2" ]; then
+                UCX_REPO=$2
+                shift
+            else
+                missing_requirement $1
+            fi
+            ;;
+        --ucx-with-gda)
+            UCX_WITH_GDA="yes"
+            ;;
+        --use-base-ucx)
+            USE_BASE_UCX=1
+            UCX_BUILD_CONTEXT_ARGS="--build-arg UCX=upstream"
+            ;;
         --arch)
             if [ "$2" ]; then
                 ARCH=$2
+                [ "$ARCH" = "arm64" ] && ARCH="aarch64"
+                [ "$ARCH" = "amd64" ] && ARCH="x86_64"
                 WHL_PLATFORM=${WHL_BASE}_${ARCH}
                 shift
             else
@@ -173,6 +202,31 @@ get_options() {
         error "ERROR: --nixl <path to nixl source> is required"
     fi
 
+    if [ -n "$UCX_SRC" ] && [ "$USE_BASE_UCX" -eq 1 ]; then
+        error "ERROR: --ucx and --use-base-ucx cannot be used together"
+    fi
+    if [ -n "$UCX_SRC" ] && { [ -n "$UCX_REF" ] || [ -n "$UCX_REPO" ]; }; then
+        error "ERROR: --ucx cannot be combined with --ucx-ref or --ucx-repo"
+    fi
+    if [ "$USE_BASE_UCX" -eq 1 ] && { [ -n "$UCX_REF" ] || [ -n "$UCX_REPO" ] || [ -n "$UCX_WITH_GDA" ]; }; then
+        error "ERROR: --use-base-ucx cannot be combined with --ucx-ref, --ucx-repo, or --ucx-with-gda"
+    fi
+
+    case "$ARCH" in
+        aarch64|arm64)
+            ARCH="aarch64"
+            DOCKER_PLATFORM_ARCH="arm64"
+            ;;
+        x86_64|amd64)
+            ARCH="x86_64"
+            DOCKER_PLATFORM_ARCH="amd64"
+            ;;
+        *)
+            DOCKER_PLATFORM_ARCH="$ARCH"
+            ;;
+    esac
+    WHL_PLATFORM=${WHL_BASE}_${ARCH}
+
     BUILD_CONTEXT_ARGS="$NIXL_BUILD_CONTEXT_ARGS $NIXL_BENCH_BUILD_CONTEXT_ARGS $UCX_BUILD_CONTEXT_ARGS"
 
     VERSION=v$latest_tag.dev.$commit_id
@@ -187,7 +241,15 @@ show_build_options() {
     echo "Building NIXLBench Image"
     echo "Dockerfile: ${DOCKER_FILE}"
     echo "NIXL Source: ${NIXL_SRC}"
-    echo "UCX Source: ${UCX_SRC} (optional)"
+    if [ -n "$UCX_SRC" ]; then
+        echo "UCX Source: ${UCX_SRC} (local build context, gda=${UCX_WITH_GDA:-no})"
+    elif [ "$USE_BASE_UCX" -eq 1 ]; then
+        echo "UCX Source: <base image UCX>"
+    else
+        echo "UCX Repo: ${UCX_REPO:-<Dockerfile default>}"
+        echo "UCX Ref: ${UCX_REF:-<Dockerfile default>}"
+        echo "UCX GDA: ${UCX_WITH_GDA:-no}"
+    fi
     echo "Build Type: ${BUILD_TYPE}"
     echo "Image Tag: ${TAG}"
     echo "Build Context: ${BUILD_CONTEXT}"
@@ -211,6 +273,10 @@ show_help() {
     echo "  [--efa-version EFA installer version]"
     echo "  [--nixlbench path/to/nixlbench/source/dir]"
     echo "  [--ucx path/to/ucx/source/dir]"
+    echo "  [--ucx-ref ucx git ref (tag, branch, or commit; default: Dockerfile UCX_REF)]"
+    echo "  [--ucx-repo ucx git repository URL (default: Dockerfile UCX_REPO)]"
+    echo "  [--ucx-with-gda enable UCX GDA-KI transport when building from source]"
+    echo "  [--use-base-ucx use UCX preinstalled in base image instead of building from source]"
     echo "  [--build-type [debug|release] to select build type]"
     echo "  [--no-cache disable docker build cache]"
     echo "  [--python-versions python versions to build for, comma separated]"
@@ -234,6 +300,9 @@ get_options "$@"
 
 BUILD_ARGS+="${BASE_IMAGE:+ --build-arg BASE_IMAGE=$BASE_IMAGE}"
 BUILD_ARGS+="${BASE_IMAGE_TAG:+ --build-arg BASE_IMAGE_TAG=$BASE_IMAGE_TAG}"
+BUILD_ARGS+="${UCX_REPO:+ --build-arg UCX_REPO=$UCX_REPO}"
+BUILD_ARGS+="${UCX_REF:+ --build-arg UCX_REF=$UCX_REF}"
+BUILD_ARGS+="${UCX_WITH_GDA:+ --build-arg UCX_WITH_GDA=$UCX_WITH_GDA}"
 BUILD_ARGS+=" --build-arg WHL_PYTHON_VERSIONS=$WHL_PYTHON_VERSIONS"
 BUILD_ARGS+=" --build-arg WHL_PLATFORM=$WHL_PLATFORM"
 BUILD_ARGS+=" --build-arg ARCH=$ARCH"
@@ -246,4 +315,4 @@ BUILD_ARGS+="${APT_MIRROR:+ --build-arg APT_MIRROR=$APT_MIRROR}"
 
 show_build_options
 
-docker build --platform linux/$ARCH -f $DOCKER_FILE $BUILD_ARGS ${DOCKER_BUILD_EXTRA_ARGS:-} $TAG $NO_CACHE $BUILD_CONTEXT_ARGS $BUILD_CONTEXT --progress plain
+docker build --platform linux/${DOCKER_PLATFORM_ARCH} -f $DOCKER_FILE $BUILD_ARGS ${DOCKER_BUILD_EXTRA_ARGS:-} $TAG $NO_CACHE $BUILD_CONTEXT_ARGS $BUILD_CONTEXT --progress plain

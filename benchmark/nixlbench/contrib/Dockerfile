@@ -21,8 +21,14 @@ ARG BASE_IMAGE_TAG="26.11-cuda13.5-devel-ubuntu24.04"
 # acceleration. Keep pinned to the same release as BASE_IMAGE_TAG.
 ARG CUOBJ_DEV_IMAGE="nvcr.io/nvidia/cuda-dl-base:26.11-cuda13.5-inference-devel-ubuntu24.04"
 
-# UCX argument is either "upstream" (default installed in base image) or "custom" (build from source)
-ARG UCX="upstream"
+# UCX argument selects the UCX source:
+#   "source"   (default) - fetch UCX from UCX_REPO at UCX_REF and build from source
+#   "custom"             - build from local UCX tree passed via --build-context ucx=<path>
+#   "upstream"           - use UCX preinstalled in BASE_IMAGE (e.g. HPC-X)
+ARG UCX="source"
+ARG UCX_REPO="https://github.com/openucx/ucx.git"
+ARG UCX_REF="v1.23.0"
+ARG UCX_WITH_GDA="no"
 ARG DEFAULT_PYTHON_VERSION="3.12"
 ARG WGET_RETRY_OPTS="--tries=10 --waitretry=15 --retry-connrefused --retry-on-http-error=429,500,502,503,504 --no-http-keep-alive --timeout=30 --read-timeout=60"
 
@@ -104,7 +110,8 @@ RUN apt-get update -y && \
     libhwloc-dev \
     build-essential \
     libevent-dev \
-    redis-tools
+    redis-tools \
+    git
 
 # Add DOCA repo + upgrade always so the RDMA reinstall below resolves MLNX/DOCA versions.
 # Skip only the DOCA SDK install when the base image already ships it.
@@ -136,41 +143,113 @@ RUN curl -fL --retry 9 --retry-delay 5 --retry-connrefused --connect-timeout 30 
 # Install Azure CLI
 RUN curl -sL https://aka.ms/InstallAzureCLIDeb | bash
 
-# --- Stage 2a: Represents using UCX from the base image ---
+# --- Stage 2a: Use UCX from the base image (opt-in via UCX=upstream) ---
 FROM os_setup_stage AS ucx_upstream_image
+ARG UCX
 RUN echo "INFO: Using UCX from base image (UCX=${UCX})."
 
-# --- Stage 2b: Represents building UCX from source ---
-FROM os_setup_stage AS ucx_custom_image
-ARG BUILD_TYPE="release"
-ARG NPROC
-RUN mkdir -p /workspace/ucx
-COPY --from=ucx . /workspace/ucx
-
-RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig echo "INFO: Starting custom UCX build..." && \
-    apt-get update -y && \
+# --- Stage 2b: Shared UCX build prerequisites ---
+FROM os_setup_stage AS ucx_build_base
+RUN apt-get update -y && \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         --reinstall autoconf automake libtool pkg-config make g++ \
         libnuma-dev librdmacm-dev ibverbs-providers libibverbs-dev rdma-core \
         ibverbs-utils libibumad-dev && \
     echo "INFO: Removing pre-existing UCX installations..." && \
     rm -rf /usr/lib/ucx /opt/hpcx/ucx && \
+    if [ -f /etc/ld.so.conf.d/hpcx.conf ]; then \
+        sed -i '\|/opt/hpcx/ucx|d' /etc/ld.so.conf.d/hpcx.conf; \
+    fi && \
+    ldconfig
+
+# --- Stage 2c: Fetch and build UCX from UCX_REPO @ UCX_REF (default) ---
+FROM ucx_build_base AS ucx_source_image
+ARG UCX_REPO
+ARG UCX_REF
+ARG UCX_WITH_GDA="no"
+ARG BUILD_TYPE="release"
+ARG NPROC
+ARG GIT_TERMINAL_PROMPT=0
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig \
+    echo "INFO: Fetching UCX from ${UCX_REPO} (ref=${UCX_REF}, gda=${UCX_WITH_GDA})..." && \
+    mkdir -p /workspace/ucx && \
+    cd /workspace/ucx && \
+    git init && \
+    git remote add origin "${UCX_REPO}" && \
+    git fetch --depth 1 origin "${UCX_REF}" && \
+    git checkout FETCH_HEAD && \
+    if [ "${UCX_REF}" = "v1.23.0" ] && \
+       grep -q 'uct_ib_md_parse_relaxed_order(&md->super, md_config, 0, 0)' src/uct/ib/mlx5/dv/ib_mlx5dv_md.c 2>/dev/null; then \
+        echo "INFO: Applying openucx/ucx#12112 (94b0f8c) for non-DEVX PCIe relaxed ordering..." && \
+        git fetch --depth 2 origin 94b0f8c30996a80f13aee57565bc2a3155ef34f2 && \
+        git show 94b0f8c30996a80f13aee57565bc2a3155ef34f2 -- src/uct/ib/mlx5/dv/ib_mlx5dv_md.c | git apply; \
+    fi && \
+    ./autogen.sh && \
+    if [ "$UCX_WITH_GDA" = "yes" ] && [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
+        echo "ERROR: UCX submodule external/gpunetio could not be fetched (needed by the gda module)" >&2; \
+        exit 1; \
+    fi && \
+    echo "INFO: Building UCX (${UCX_REF})..." && \
+    ./contrib/configure-release --enable-mt \
+                                --enable-shared \
+                                --disable-static \
+                                --disable-doxygen-doc \
+                                --enable-optimizations \
+                                --without-avx \
+                                --enable-cma \
+                                --enable-devel-headers \
+                                --with-cuda=/usr/local/cuda \
+                                --with-verbs \
+                                --with-dm \
+                                --without-gdrcopy \
+                                --without-go \
+                                $(if [ "$UCX_WITH_GDA" != "yes" ]; then echo "--without-gda"; fi) \
+                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) && \
+    make -j${NPROC:-$(nproc)} && \
+    make -j${NPROC:-$(nproc)} install-strip && \
+    ldconfig && \
+    cd / && \
+    rm -rf /workspace/ucx && \
+    echo "INFO: Finished building and installing UCX (${UCX_REF})."
+
+# --- Stage 2d: Build UCX from a local build context (--ucx <path>) ---
+FROM ucx_build_base AS ucx_custom_image
+ARG UCX_WITH_GDA="no"
+ARG BUILD_TYPE="release"
+ARG NPROC
+ARG GIT_TERMINAL_PROMPT=0
+RUN mkdir -p /workspace/ucx
+COPY --from=ucx . /workspace/ucx
+
+RUN --mount=type=secret,id=ghconfig,target=/root/.gitconfig \
+    echo "INFO: Starting custom UCX build (gda=${UCX_WITH_GDA})..." && \
     cd /workspace/ucx && \
     ./autogen.sh && \
-    # autogen.sh only warns if the gpunetio submodule fetch fails; gda then fails in make
-    if [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
+    if [ "$UCX_WITH_GDA" = "yes" ] && [ -d external/gpunetio ] && [ -z "$(ls -A external/gpunetio)" ]; then \
         echo "ERROR: UCX submodule external/gpunetio could not be fetched (needed by the gda module)" >&2; \
         exit 1; \
     fi && \
     echo "INFO: Building UCX..." && \
-    ./contrib/configure-release --with-cuda=/usr/local/cuda \
-                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) \
-                                --enable-mt \
+    ./contrib/configure-release --enable-mt \
+                                --enable-shared \
+                                --disable-static \
+                                --disable-doxygen-doc \
+                                --enable-optimizations \
+                                --without-avx \
+                                --enable-cma \
+                                --enable-devel-headers \
+                                --with-cuda=/usr/local/cuda \
+                                --with-verbs \
+                                --with-dm \
                                 --without-gdrcopy \
-                                --without-go && \
+                                --without-go \
+                                $(if [ "$UCX_WITH_GDA" != "yes" ]; then echo "--without-gda"; fi) \
+                                $(if [ "$BUILD_TYPE" = "debug" ]; then echo "--enable-debug"; fi) && \
     make -j${NPROC:-$(nproc)} && \
-    make install && \
+    make -j${NPROC:-$(nproc)} install-strip && \
+    ldconfig && \
     cd / && \
+    rm -rf /workspace/ucx && \
     echo "INFO: Finished building and installing UCX."
 
 # --- Stage 3: UCX Image Selection ---

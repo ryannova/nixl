@@ -182,7 +182,11 @@ cd nixl/benchmark/nixlbench/contrib
 |--------|-------------|---------|
 | `--nixl <path>` | Path to NIXL source directory | Parent NIXL Directory |
 | `--nixlbench <path>` | Path to NIXLBench source directory | Current directory |
-| `--ucx <path>` | Path to custom UCX source (optional) | Uses base image UCX |
+| `--ucx <path>` | Path to local custom UCX source tree (optional) | Clones and builds UCX `v1.23.0` (+ `94b0f8c` non-DEVX relaxed-ordering fix) from source |
+| `--ucx-ref <ref>` | UCX git ref (tag, branch, or SHA) when building from source | `v1.23.0` |
+| `--ucx-repo <url>` | UCX git repository URL when building from source | `https://github.com/openucx/ucx.git` |
+| `--ucx-with-gda` | Enable UCX GDA-KI transport when building from source | Disabled (`--without-gda`) |
+| `--use-base-ucx` | Use UCX preinstalled in base image instead of building from source | Disabled |
 | `--build-type <type>` | Build type: `debug` or `release` | `release` |
 | `--base-image <image>` | Base Docker image | `nvcr.io/nvidia/cuda-dl-base` |
 | `--base-image-tag <tag>` | Base image tag | `26.11-cuda13.5-devel-ubuntu24.04` |
